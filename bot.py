@@ -80,7 +80,7 @@ ELEVENLABS_USAGE_LOCK = threading.Lock()
 ELEVENLABS_ACTIVE_KEY_INDEX = 0
 ELEVENLABS_VOICE_CACHE_TTL_SECONDS = 600
 ELEVENLABS_VOICE_CACHE_LOCK = threading.Lock()
-ELEVENLABS_VOICE_LOOKUP_CACHE: dict[tuple[str, str], tuple[float, str | None]] = {}
+ELEVENLABS_VOICE_LOOKUP_CACHE: dict[tuple[str, str], tuple[float, str | None, int]] = {}
 ELEVENLABS_MODEL_CAPABILITY_CACHE: dict[str, tuple[float, bool]] = {}
 
 ELEVENLABS_VOICE_PRESETS = {
@@ -95,6 +95,7 @@ ELEVENLABS_VOICE_PRESETS = {
 }
 
 ELEVENLABS_DEFAULT_VOICE_ID = "pNInz6obpgDQGcFmaJgB"
+ELEVENLABS_SU_VOICE_ID = "cgSgspJ2msm6clMCkdW9"
 ELEVENLABS_OFFICIAL_VOICE_IDS = {
     "adam": ELEVENLABS_DEFAULT_VOICE_ID,
     "rachel": "21m00Tcm4TlvDq8ikWAM",
@@ -810,8 +811,11 @@ def _elevenlabs_request(
     raise last_error
 
 
-def lookup_elevenlabs_voice_id(voice_name: str) -> tuple[str | None, int]:
-    """Resolve an exact account voice name through the provider's non-billing catalog API."""
+def lookup_elevenlabs_voice_id(
+    voice_name: str, *, force_refresh: bool = False
+) -> tuple[str | None, int]:
+    """Resolve an exact account voice name by checking each configured key's catalog."""
+    global ELEVENLABS_ACTIVE_KEY_INDEX
     normalized_name = voice_name.strip().casefold()
     keys = list(ELEVENLABS_API_KEYS)
     if not keys:
@@ -820,44 +824,75 @@ def lookup_elevenlabs_voice_id(voice_name: str) -> tuple[str | None, int]:
         )
     with ELEVENLABS_KEY_LOCK:
         start_index = ELEVENLABS_ACTIVE_KEY_INDEX % len(keys)
-    start_key_id = _elevenlabs_key_id(keys[start_index])
-    cache_key = (start_key_id, normalized_name)
+    pool_id = hashlib.sha256("\0".join(keys).encode("utf-8")).hexdigest()[:16]
+    cache_key = (pool_id, normalized_name)
     now = time.monotonic()
     with ELEVENLABS_VOICE_CACHE_LOCK:
         cached = ELEVENLABS_VOICE_LOOKUP_CACHE.get(cache_key)
-        if cached and cached[0] > now:
-            return cached[1], start_index
+        if cached and cached[0] > now and not force_refresh:
+            return cached[1], cached[2]
 
-    response, key_index = _elevenlabs_request(
-        "https://api.elevenlabs.io/v1/voices",
-        "voice catalog",
-        http_method="GET",
-        params={"search": voice_name, "page_size": 100},
-        timeout=(5, 8),
-    )
-    try:
-        payload = response.json()
-    except ValueError as exc:
-        raise RuntimeError("ElevenLabs returned an unreadable voice catalog response.") from exc
-    voices = payload.get("voices", []) if isinstance(payload, dict) else []
-    voice_id = next(
-        (
-            voice.get("voice_id")
-            for voice in voices
-            if isinstance(voice, dict)
-            and str(voice.get("name", "")).strip().casefold() == normalized_name
-            and isinstance(voice.get("voice_id"), str)
-            and voice["voice_id"].strip()
-        ),
-        None,
-    )
-    key_id = _elevenlabs_key_id(keys[key_index])
-    with ELEVENLABS_VOICE_CACHE_LOCK:
-        ELEVENLABS_VOICE_LOOKUP_CACHE[(key_id, normalized_name)] = (
-            time.monotonic() + ELEVENLABS_VOICE_CACHE_TTL_SECONDS,
-            voice_id.strip() if voice_id else None,
+    successful_key_index = None
+    last_error = None
+    for attempt in range(len(keys)):
+        key_index = (start_index + attempt) % len(keys)
+        try:
+            response = requests.get(
+                "https://api.elevenlabs.io/v1/voices",
+                headers={"xi-api-key": keys[key_index]},
+                params={"search": voice_name, "page_size": 100},
+                timeout=(5, 8),
+            )
+        except requests.exceptions.RequestException as exc:
+            last_error = exc
+            continue
+        if not response.ok:
+            error_code, error_message = _elevenlabs_response_error(response)
+            last_error = ElevenLabsAPIError(
+                response.status_code, "voice catalog", error_code=error_code, message=error_message
+            )
+            logger.info(
+                "ElevenLabs voice catalog lookup failed for configured key %s of %s (HTTP %s).",
+                attempt + 1,
+                len(keys),
+                response.status_code,
+            )
+            continue
+
+        successful_key_index = key_index
+        with ELEVENLABS_KEY_LOCK:
+            ELEVENLABS_ACTIVE_KEY_INDEX = key_index
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            last_error = RuntimeError("ElevenLabs returned an unreadable voice catalog response.")
+            continue
+        voices = payload.get("voices", []) if isinstance(payload, dict) else []
+        voice_id = next(
+            (
+                voice.get("voice_id")
+                for voice in voices
+                if isinstance(voice, dict)
+                and str(voice.get("name", "")).strip().casefold() == normalized_name
+                and isinstance(voice.get("voice_id"), str)
+                and voice["voice_id"].strip()
+            ),
+            None,
         )
-    return (voice_id.strip() if voice_id else None), key_index
+        if voice_id:
+            result = voice_id.strip()
+            with ELEVENLABS_VOICE_CACHE_LOCK:
+                ELEVENLABS_VOICE_LOOKUP_CACHE[cache_key] = (
+                    time.monotonic() + ELEVENLABS_VOICE_CACHE_TTL_SECONDS,
+                    result,
+                    key_index,
+                )
+            return result, key_index
+
+    if successful_key_index is None and last_error is not None:
+        raise last_error
+    result_index = successful_key_index if successful_key_index is not None else start_index
+    return None, result_index
 
 
 def elevenlabs_model_supports_style(model_id: str) -> bool:
@@ -915,16 +950,18 @@ def _generate_elevenlabs_audio(
     voice_settings = {"stability": stability}
     if supports_style:
         voice_settings["style"] = style
+    payload = {
+        "text": cleaned_text,
+        "model_id": "eleven_multilingual_v2",
+        # multilingual_v2 does not accept language_code; UTF-8 Burmese is sent verbatim.
+        "voice_settings": voice_settings,
+    }
     response, key_index = _elevenlabs_request(
         f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}",
         "tts",
+        headers={"Content-Type": "application/json; charset=utf-8"},
         params={"output_format": "mp3_44100_128"},
-        json={
-            "text": cleaned_text,
-            "model_id": ELEVENLABS_TTS_MODEL,
-            # multilingual_v2 does not accept language_code; the model infers language.
-            "voice_settings": voice_settings,
-        },
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
         timeout=(15, 120),
     )
     if not response.content:
@@ -2074,41 +2111,42 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         if voice_key in ELEVENLABS_VOICE_PRESETS and data == f"eleven:voice:{voice_key}":
             voice_name, voice_description = ELEVENLABS_VOICE_PRESETS[voice_key]
             voice_id = ELEVENLABS_OFFICIAL_VOICE_IDS.get(voice_key)
-            fallback_used = False
-            if not voice_id:
+            used_exact_su_id = False
+            if voice_key in {"su", "yan", "htet"}:
                 try:
-                    voice_id, _ = await asyncio.to_thread(lookup_elevenlabs_voice_id, voice_name)
-                except Exception as exc:
-                    logger.warning(
-                        "ElevenLabs custom voice lookup failed for %s (%s); using Adam fallback.",
-                        voice_key,
-                        type(exc).__name__,
+                    account_voice_id, _ = await asyncio.to_thread(
+                        lookup_elevenlabs_voice_id,
+                        voice_name,
+                        force_refresh=(voice_key == "su"),
                     )
-                    voice_id = None
-                if not voice_id:
-                    voice_id = ELEVENLABS_DEFAULT_VOICE_ID
-                    fallback_used = True
+                    if account_voice_id:
+                        voice_id = account_voice_id
+                except Exception as exc:
+                    logger.warning("ElevenLabs voice lookup failed for %s (%s).", voice_key, type(exc).__name__)
+                if not voice_id and voice_key == "su":
+                    voice_id = ELEVENLABS_SU_VOICE_ID
+                    used_exact_su_id = True
             if voice_id:
                 context.user_data["elevenlabs_selected_voice_id"] = voice_id
-                if fallback_used:
-                    context.user_data["elevenlabs_selected_voice_key"] = "adam"
+                context.user_data["elevenlabs_selected_voice_key"] = voice_key
+                if used_exact_su_id:
                     await query.edit_message_text(
-                        f"{voice_name} is not available right now; using Adam automatically. Send text to generate speech.",
+                        "Su’s catalog entry was unavailable; using Su’s configured exact voice ID. "
+                        "No other speaker will be substituted. Send text to generate speech.",
                         reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("« ElevenLabs Menu", callback_data="eleven:menu")]]),
                     )
                 else:
-                    context.user_data["elevenlabs_selected_voice_key"] = voice_key
                     await query.edit_message_text(
                         f"Selected {voice_name} — {voice_description}. Send text to generate speech.",
                         reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("« ElevenLabs Menu", callback_data="eleven:menu")]]),
                     )
             else:
-                # Defensive: fixed fallback should make this branch unreachable.
-                context.user_data["elevenlabs_selected_voice_id"] = ELEVENLABS_DEFAULT_VOICE_ID
-                context.user_data["elevenlabs_selected_voice_key"] = "adam"
+                context.user_data.pop("elevenlabs_selected_voice_id", None)
+                context.user_data.pop("elevenlabs_selected_voice_key", None)
                 await query.edit_message_text(
-                    "Using Adam as the default ElevenLabs voice. Send text to generate speech.",
-                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("« ElevenLabs Menu", callback_data="eleven:menu")]]),
+                    f"{voice_name} was not found in the configured ElevenLabs voice catalogs. "
+                    "No other voice was selected. Add this exact voice to an account key and try again.",
+                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("« Voice Menu", callback_data="eleven:voices")]]),
                 )
         else:
             await _show_invalid_callback(query)
@@ -2229,9 +2267,14 @@ async def handle_elevenlabs_text(update: Update, context: ContextTypes.DEFAULT_T
     if not ELEVENLABS_API_KEYS:
         await message.reply_text(elevenlabs_failure_message(ElevenLabsConfigurationError("missing key")))
         return
-    voice_id = context.user_data.get("elevenlabs_selected_voice_id") or ELEVENLABS_DEFAULT_VOICE_ID
-    context.user_data.setdefault("elevenlabs_selected_voice_id", voice_id)
-    context.user_data.setdefault("elevenlabs_selected_voice_key", "adam")
+    voice_id = context.user_data.get("elevenlabs_selected_voice_id")
+    if not voice_id:
+        await message.reply_text(
+            "No ElevenLabs voice ID is resolved for your selected voice. No other speaker will be substituted. "
+            "Choose a voice again or ensure the exact custom voice is available in your configured account keys.",
+            reply_markup=elevenlabs_menu_keyboard(context.user_data),
+        )
+        return
     if len(text) > MAX_TEXT_LENGTH:
         await message.reply_text(
             f"Text too long ({len(text)} characters). Maximum is {MAX_TEXT_LENGTH}."
