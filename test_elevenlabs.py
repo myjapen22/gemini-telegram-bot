@@ -213,7 +213,15 @@ class ElevenLabsProviderTests(unittest.TestCase):
             self.assertEqual(payload["text"], "မင်္ဂလာပါ။")
             self.assertEqual(payload["model_id"], "eleven_multilingual_v2")
             self.assertNotIn("language_code", payload)
-            self.assertEqual(payload["voice_settings"], {"stability": 0.38, "style": 0.18})
+            self.assertEqual(
+                payload["voice_settings"],
+                {
+                    "stability": 0.38,
+                    "similarity_boost": 0.75,
+                    "use_speaker_boost": True,
+                    "style": 0.18,
+                },
+            )
             self.assertEqual(kwargs["timeout"], (15, 120))
             saved = __import__("json").loads(usage_path.read_text(encoding="utf-8"))
             self.assertEqual(sum(saved["keys"].values()), len("မင်္ဂလာပါ။"))
@@ -228,7 +236,10 @@ class ElevenLabsProviderTests(unittest.TestCase):
         self.assertEqual(payload["text"], "ဟယ်လို")
         self.assertEqual(payload["model_id"], "eleven_multilingual_v2")
         self.assertNotIn("language_code", payload)
-        self.assertEqual(payload["voice_settings"], {"stability": 0.28})
+        self.assertEqual(
+            payload["voice_settings"],
+            {"stability": 0.28, "similarity_boost": 0.75, "use_speaker_boost": True},
+        )
 
     def test_elevenlabs_voice_creation_helper_is_removed(self):
         self.assertFalse(hasattr(bot, "create_elevenlabs_voice"))
@@ -336,17 +347,22 @@ class ElevenLabsMenuTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(user_data["elevenlabs_selected_voice_key"], voice_key)
                 self.assertIn("Send text", callback.edits[-1][0])
 
-    async def test_su_catalog_empty_uses_exact_su_id_never_adam(self):
+    async def test_su_catalog_empty_clears_selection_and_reports_missing_in_burmese(self):
         callback = FakeCallback("eleven:voice:su")
-        user_data = {"active_tts_engine": "elevenlabs"}
+        user_data = {
+            "active_tts_engine": "elevenlabs",
+            "elevenlabs_selected_voice_id": bot.ELEVENLABS_DEFAULT_VOICE_ID,
+            "elevenlabs_selected_voice_key": "adam",
+        }
         bot.ELEVENLABS_VOICE_LOOKUP_CACHE.clear()
         with patch.object(bot, "ELEVENLABS_API_KEYS", ["key-one"]), patch.object(
             bot.requests, "get", return_value=response(200, {"voices": []}, b"")
         ) as get:
             await bot.callback_handler(owner_update(callback_query=callback), SimpleNamespace(user_data=user_data))
-        self.assertEqual(user_data["elevenlabs_selected_voice_id"], bot.ELEVENLABS_SU_VOICE_ID)
-        self.assertEqual(user_data["elevenlabs_selected_voice_key"], "su")
-        self.assertIn("Su’s configured exact voice ID", callback.edits[-1][0])
+        self.assertNotIn("elevenlabs_selected_voice_id", user_data)
+        self.assertNotIn("elevenlabs_selected_voice_key", user_data)
+        self.assertIn("Su ကို သင့် ElevenLabs Voice Library/account ထဲတွင် မတွေ့ပါ", callback.edits[-1][0])
+        self.assertIn("အခြား speaker သို့ အလိုအလျောက် မပြောင်းပါ", callback.edits[-1][0])
         self.assertEqual(get.call_args.args[0], "https://api.elevenlabs.io/v1/voices")
 
     async def test_su_selection_refreshes_a_cached_catalog_match(self):
@@ -384,6 +400,20 @@ class ElevenLabsMenuTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(get.call_args_list[1].kwargs["headers"]["xi-api-key"], "key-two")
         self.assertIn("Selected Su", callback.edits[-1][0])
 
+    async def test_yan_and_htet_also_force_fresh_catalog_lookups(self):
+        for voice_key, voice_name in (("yan", "Yan"), ("htet", "Htet")):
+            with self.subTest(voice_key=voice_key):
+                callback = FakeCallback(f"eleven:voice:{voice_key}")
+                user_data = {"active_tts_engine": "elevenlabs"}
+                with patch.object(
+                    bot, "lookup_elevenlabs_voice_id", return_value=(f"account-{voice_key}", 0)
+                ) as lookup:
+                    await bot.callback_handler(
+                        owner_update(callback_query=callback), SimpleNamespace(user_data=user_data)
+                    )
+                self.assertEqual(user_data["elevenlabs_selected_voice_id"], f"account-{voice_key}")
+                lookup.assert_called_once_with(voice_name, force_refresh=True)
+
     async def test_missing_yan_voice_does_not_swap_to_another_speaker(self):
         callback = FakeCallback("eleven:voice:yan")
         user_data = {
@@ -398,7 +428,7 @@ class ElevenLabsMenuTests(unittest.IsolatedAsyncioTestCase):
             await bot.callback_handler(owner_update(callback_query=callback), SimpleNamespace(user_data=user_data))
         self.assertNotIn("elevenlabs_selected_voice_id", user_data)
         self.assertNotIn("elevenlabs_selected_voice_key", user_data)
-        self.assertIn("No other voice was selected", callback.edits[-1][0])
+        self.assertIn("အခြား speaker သို့ အလိုအလျောက် မပြောင်းပါ", callback.edits[-1][0])
 
     async def test_custom_voice_lookup_error_never_selects_adam(self):
         callback = FakeCallback("eleven:voice:htet")
@@ -408,7 +438,7 @@ class ElevenLabsMenuTests(unittest.IsolatedAsyncioTestCase):
         ):
             await bot.callback_handler(owner_update(callback_query=callback), SimpleNamespace(user_data=user_data))
         self.assertNotIn("elevenlabs_selected_voice_id", user_data)
-        self.assertIn("No other voice was selected", callback.edits[-1][0])
+        self.assertIn("အတည်မပြုနိုင်သော အသံဖြင့် synthesis မလုပ်ခဲ့ပါ", callback.edits[-1][0])
 
     async def test_style_selection_is_per_user_and_shows_selected_controls(self):
         callback = FakeCallback("eleven:style:dark_horror")
@@ -440,19 +470,63 @@ class ElevenLabsMenuTests(unittest.IsolatedAsyncioTestCase):
             },
         )
 
-    def test_voice_lookup_is_cached_and_matches_exact_display_name(self):
+    def test_voice_lookup_matches_case_insensitive_prefixed_suffixed_names_and_labels(self):
         bot.ELEVENLABS_VOICE_LOOKUP_CACHE.clear()
         catalog = {"voices": [
-            {"name": "Su Alternate", "voice_id": "wrong-id"},
-            {"name": "Su", "voice_id": "right-id"},
+            {"name": "My Su Alternate", "voice_id": "prefixed-id"},
+            {"name": "Yan Narration", "voice_id": "yan-id"},
+            {"name": "Local Voice", "labels": {"description": "Htet Burmese narrator"}, "voice_id": "label-id"},
         ]}
         with patch.object(bot, "ELEVENLABS_API_KEYS", ["key-one"]), patch.object(
             bot.requests, "get", return_value=response(200, catalog, b"")
         ) as get:
-            self.assertEqual(bot.lookup_elevenlabs_voice_id("Su"), ("right-id", 0))
-            self.assertEqual(bot.lookup_elevenlabs_voice_id("Su"), ("right-id", 0))
-        get.assert_called_once()
+            self.assertEqual(bot.lookup_elevenlabs_voice_id("su"), ("prefixed-id", 0))
+            self.assertEqual(bot.lookup_elevenlabs_voice_id("Yan"), ("yan-id", 0))
+            self.assertEqual(bot.lookup_elevenlabs_voice_id("Htet"), ("label-id", 0))
+            self.assertEqual(bot.lookup_elevenlabs_voice_id("Su"), ("prefixed-id", 0))
+        self.assertEqual(get.call_count, 3)
         self.assertEqual(get.call_args.args[0], "https://api.elevenlabs.io/v1/voices")
+
+    def test_voice_lookup_pages_through_full_catalog(self):
+        bot.ELEVENLABS_VOICE_LOOKUP_CACHE.clear()
+        with patch.object(bot, "ELEVENLABS_API_KEYS", ["key-one"]), patch.object(
+            bot.requests,
+            "get",
+            side_effect=[
+                response(200, {"voices": [{"name": "Unrelated", "voice_id": "other"}], "has_more": True, "next_page_token": "page-2"}, b""),
+                response(200, {"voices": [{"name": "Htet Narrator", "voice_id": "htet-id"}], "has_more": False}, b""),
+            ],
+        ) as get:
+            self.assertEqual(bot.lookup_elevenlabs_voice_id("Htet", force_refresh=True), ("htet-id", 0))
+        self.assertEqual(get.call_count, 2)
+        self.assertEqual(get.call_args_list[1].kwargs["params"]["next_page_token"], "page-2")
+
+    def test_preferred_id_match_does_not_switch_to_another_same_name_voice(self):
+        catalog = {"voices": [
+            {"name": "Su Burmese", "voice_id": "other-su-id"},
+            {"name": "My Su Voice", "voice_id": "selected-su-id"},
+        ]}
+        with patch.object(bot, "ELEVENLABS_API_KEYS", ["key-one"]), patch.object(
+            bot.requests, "get", return_value=response(200, catalog, b"")
+        ) as get:
+            self.assertEqual(
+                bot.lookup_elevenlabs_voice_id(
+                    "Su", force_refresh=True, preferred_voice_id="selected-su-id"
+                ),
+                ("selected-su-id", 0),
+            )
+        get.assert_called_once()
+        with patch.object(bot, "ELEVENLABS_API_KEYS", ["key-one"]), patch.object(
+            bot.requests,
+            "get",
+            return_value=response(200, {"voices": [{"name": "Su Burmese", "voice_id": "other-su-id"}]}, b""),
+        ):
+            self.assertEqual(
+                bot.lookup_elevenlabs_voice_id(
+                    "Su", force_refresh=True, preferred_voice_id="removed-su-id"
+                ),
+                (None, 0),
+            )
 
     def test_character_estimate_counts_only_text_sent_to_v2(self):
         self.assertEqual(
@@ -502,6 +576,49 @@ class ElevenLabsMenuTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("LOCAL USAGE REPORT", message.status.edits[-1])
         self.assertIn("100%", message.status.edits[-1])
 
+    async def test_custom_voice_is_revalidated_before_synthesis_and_uses_fresh_id(self):
+        message = FakeMessage("မင်္ဂလာပါ")
+        user_data = {
+            "active_tts_engine": "elevenlabs",
+            "elevenlabs_selected_voice_id": "stale-voice-id",
+            "elevenlabs_selected_voice_key": "su",
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / "speech.mp3"
+            output.write_bytes(b"mp3 bytes")
+            with patch.object(bot, "lookup_elevenlabs_voice_id", return_value=("fresh-su-id", 0)) as lookup, patch.object(
+                bot, "compile_elevenlabs_to_mp3", return_value=(output, 0)
+            ) as compile_audio, patch.object(
+                bot, "convert_to_voice_note", side_effect=OSError("skip voice note")
+            ), patch.object(
+                bot, "elevenlabs_usage_report", return_value="LOCAL USAGE REPORT"
+            ), patch.object(bot, "ELEVENLABS_API_KEYS", ["key-one"]):
+                await bot.handle_elevenlabs_text(
+                    owner_update(message), SimpleNamespace(user_data=user_data), message.text
+                )
+        lookup.assert_called_once_with(
+            "Su", force_refresh=True, preferred_voice_id="stale-voice-id"
+        )
+        self.assertEqual(user_data["elevenlabs_selected_voice_id"], "fresh-su-id")
+        self.assertEqual(compile_audio.call_args.args[1], "fresh-su-id")
+
+    async def test_missing_custom_voice_during_synthesis_clears_selection_without_audio(self):
+        message = FakeMessage("မင်္ဂလာပါ")
+        user_data = {
+            "active_tts_engine": "elevenlabs",
+            "elevenlabs_selected_voice_id": "stale-voice-id",
+            "elevenlabs_selected_voice_key": "yan",
+        }
+        with patch.object(bot, "lookup_elevenlabs_voice_id", return_value=(None, 0)), patch.object(
+            bot, "compile_elevenlabs_to_mp3"
+        ) as compile_audio, patch.object(bot, "ELEVENLABS_API_KEYS", ["key-one"]):
+            await bot.handle_elevenlabs_text(
+                owner_update(message), SimpleNamespace(user_data=user_data), message.text
+            )
+        compile_audio.assert_not_called()
+        self.assertNotIn("elevenlabs_selected_voice_id", user_data)
+        self.assertIn("Yan ကို သင့် ElevenLabs Voice Library/account ထဲတွင် မတွေ့တော့ပါ", message.replies[0][0])
+
     async def test_elevenlabs_text_without_locked_voice_is_not_synthesized_as_adam(self):
         message = FakeMessage("မင်္ဂလာပါ")
         user_data = {"active_tts_engine": "elevenlabs"}
@@ -512,7 +629,7 @@ class ElevenLabsMenuTests(unittest.IsolatedAsyncioTestCase):
                 owner_update(message), SimpleNamespace(user_data=user_data), message.text
             )
         compile_audio.assert_not_called()
-        self.assertIn("No other speaker will be substituted", message.replies[0][0])
+        self.assertIn("အခြား speaker သို့ အလိုအလျောက် မပြောင်းပါ", message.replies[0][0])
 
 
 if __name__ == "__main__":
