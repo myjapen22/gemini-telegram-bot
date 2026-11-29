@@ -28,7 +28,5 @@ services:
         value: normal
       - key: MAX_TEXT_LENGTH
         value: "4000"
-      - key: ELEVENLABS_TTS_MODEL
-        value: eleven_v3
       - key: ELEVENLABS_LOCAL_CHAR_QUOTA_PER_KEY
         value: "10000"

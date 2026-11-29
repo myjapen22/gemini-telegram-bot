@@ -1,6 +1,6 @@
 # Telegram Gemini Text-to-Speech Bot
 
-Private Telegram bot with Gemini TTS, ElevenLabs Burmese TTS/Instant Voice Cloning, and Fish Audio cloning. It converts audio with FFmpeg and delivers voice notes plus downloadable MP3 files through Telegram.
+Private Telegram bot with Gemini TTS, ElevenLabs Text-To-Speech, and Fish Audio instant voice cloning. It converts audio with FFmpeg and delivers voice notes plus downloadable MP3 files through Telegram.
 
 ## Render free web-service mode
 
@@ -30,15 +30,14 @@ MAX_TEXT_LENGTH=4000
 # Optional ElevenLabs. Prefer a comma-separated pool; the single key is a fallback.
 ELEVENLABS_API_KEYS=<key-1>,<key-2>
 # ELEVENLABS_API_KEY=<single-key-fallback>
-ELEVENLABS_TTS_MODEL=eleven_v3
 ELEVENLABS_LOCAL_CHAR_QUOTA_PER_KEY=10000
 ```
 
 `ELEVENLABS_API_KEYS` supports any number of comma-separated keys and takes precedence over `ELEVENLABS_API_KEY`. Keep key values only in Render's **Environment** settings; do not commit them or send them in Telegram. Startup logs print the key count only. The bot tries another key for invalid-key and quota/credit errors, and for key-level rate limits; it does not rotate on provider-busy or subscription concurrency errors because another key from the same account cannot resolve those.
 
-ElevenLabs' current API pricing lists 10,000 monthly characters for the Free tier for v3 TTS, but this is an account/subscription allowance, not 10,000 characters for each API key. ElevenLabs Instant Voice Cloning requires Starter or above. The bot's **Check Remaining Credits / Usage Stats** button performs no provider call: it reports bot-local characters sent through each key, using `ELEVENLABS_LOCAL_CHAR_QUOTA_PER_KEY` (default `10000`) as a configurable estimate. It is not a live provider balance; keys on the same account can share a quota, and the summed pool can overstate real available usage. Counters are kept in `/tmp/elevenlabs_usage.json`, reset at UTC month boundaries, and may be lost when Render replaces the ephemeral instance. Burmese is supported by Eleven v3; the bot defaults to that model. See [ElevenLabs API pricing](https://elevenlabs.io/pricing/api), [supported languages](https://elevenlabs.io/docs/help-center/other/what-languages-do-you-support), and [Instant Voice Cloning plan eligibility](https://elevenlabs.io/docs/help-center/product/voices/my-voices/what-is-my-voices).
+The bot fixes ElevenLabs synthesis to `eleven_multilingual_v2`. Its published supported-language list does not include Burmese, so Burmese TTS quality may be inaccurate or unsupported; use Gemini for Burmese TTS or Fish Audio when you want voice cloning. The bot's **Check Remaining Credits / Usage Stats** button performs no provider call: it reports bot-local characters sent through each key, using `ELEVENLABS_LOCAL_CHAR_QUOTA_PER_KEY` (default `10000`) as a configurable estimate. It is not a live provider balance; keys on the same account can share a quota, and the summed pool can overstate real available usage. Counters are kept in `/tmp/elevenlabs_usage.json`, reset at UTC month boundaries, and may be lost when Render replaces the ephemeral instance. See [ElevenLabs supported languages](https://elevenlabs.io/docs/help-center/other/what-languages-do-you-support).
 
-The ElevenLabs submenu keeps voice and movie-style choices per Telegram user, independently of Gemini settings. Preset names such as Su, Yan, Htet, Brian, Adam, and Rachel are looked up by exact name in the authenticated account's voice catalog; they are display labels, not hard-coded voice IDs. If a preset is unavailable, the bot offers a sample-cloning flow that creates a voice under that preset name. Movie styles use a v3 audio tag and stability override per request; the numeric style value is included only when the selected ElevenLabs model reports `can_use_style`. Catalog/model metadata reads are separate from TTS generation, and usage reporting itself remains local-only.
+The ElevenLabs TTS submenu keeps voice and movie-style choices per Telegram user, independently of Gemini settings. Preset names are resolved by exact name in the authenticated account's voice catalog; they are labels, not hard-coded IDs. If a preset is unavailable, add it to your ElevenLabs account or select another available voice. Movie styles use per-request stability and, when the model reports `can_use_style`, a numeric style value; v3-only audio tags are not sent. Voice/model metadata lookups are separate from TTS generation, and usage reporting itself remains local-only.
 
 ## Render deployment
 
@@ -78,9 +77,9 @@ python bot.py
 
 ## Telegram menu and commands
 
-Use `/start` to open the inline menu. Select Gemini TTS, ElevenLabs Voice & TTS, Fish Audio Voice Engine, Check Remaining Credits / Usage Stats, or Help / Guide. Selecting an engine updates only that user's active session; switching away clears pending local Fish Audio sample state while keeping saved ElevenLabs voices available in the chat. Gemini voice, speed, style, and multi-speaker settings remain available under the menu's settings button.
+Use `/start` to open the inline menu. Select Gemini TTS, ElevenLabs Text-To-Speech (TTS), Fish Audio Voice Engine, Check Remaining Credits / Usage Stats, or Help / Guide. Selecting an engine updates only that user's active session; switching away clears pending local Fish Audio sample state while keeping the user's ElevenLabs TTS choices. Gemini voice, speed, style, and multi-speaker settings remain available under the menu's settings button.
 
-To test ElevenLabs, open `/start`, choose **ElevenLabs Voice & TTS**, then choose a voice and one of the ten movie styles. Preset names are resolved against the voices in your account; if a name is missing, choose **Clone sample as this preset** and send an authorized 10–180 second sample. For best results, use 1–2 minutes of one speaker with little background noise. The sample is sent to ElevenLabs to create a provider-side voice, so use only your own voice or audio you have explicit permission to clone. On Free tier, TTS may use the account's included characters, but Instant Voice Cloning itself requires Starter or above. Generated voice-note/MP3 captions show the bot-local character estimate.
+To test ElevenLabs, open `/start`, choose **ElevenLabs Text-To-Speech (TTS)**, select one of the six voices already available in your ElevenLabs account, optionally choose one of the ten movie styles, and send text. If a display-name preset is missing from the account, add it in ElevenLabs or choose another voice; this bot does not create ElevenLabs clones. The TTS request uses `eleven_multilingual_v2`, which does not officially list Burmese support, so Burmese output may be inaccurate. Fish Audio remains the free voice-cloning option. Generated voice-note/MP3 captions show the bot-local character estimate.
 
 The usage menu is local-only and makes no API request. Its estimate applies the configured per-key budget for the current UTC month and should not be interpreted as the account's actual available balance.
 
