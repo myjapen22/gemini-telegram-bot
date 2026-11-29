@@ -90,6 +90,17 @@ ELEVENLABS_VOICE_PRESETS = {
     "brian": ("Brian", "Deep Resonant Recap Male"),
     "adam": ("Adam", "Conversational Male"),
     "rachel": ("Rachel", "Clear Female"),
+    "nicole": ("Nicole", "Warm & Expressive Female"),
+    "george": ("George", "Warm & Mature Male"),
+}
+
+ELEVENLABS_DEFAULT_VOICE_ID = "pNInz6obpgDQGcFmaJgB"
+ELEVENLABS_OFFICIAL_VOICE_IDS = {
+    "adam": ELEVENLABS_DEFAULT_VOICE_ID,
+    "rachel": "21m00Tcm4TlvDq8ikWAM",
+    "brian": "nPczCjz122A6t59948h3",
+    "nicole": "piTKgcWaBjgDchigvfiM",
+    "george": "JBFqnCBsd6RMkjVDRZzb",
 }
 
 # Style presets map to per-request voice settings; Eleven v3-only audio tags are not sent.
@@ -818,11 +829,11 @@ def lookup_elevenlabs_voice_id(voice_name: str) -> tuple[str | None, int]:
             return cached[1], start_index
 
     response, key_index = _elevenlabs_request(
-        "https://api.elevenlabs.io/v2/voices",
+        "https://api.elevenlabs.io/v1/voices",
         "voice catalog",
         http_method="GET",
         params={"search": voice_name, "page_size": 100},
-        timeout=(10, 30),
+        timeout=(5, 8),
     )
     try:
         payload = response.json()
@@ -2061,32 +2072,44 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     elif data.startswith("eleven:voice:"):
         voice_key = data.removeprefix("eleven:voice:")
         if voice_key in ELEVENLABS_VOICE_PRESETS and data == f"eleven:voice:{voice_key}":
-            if not ELEVENLABS_API_KEYS:
-                await query.edit_message_text(elevenlabs_failure_message(ElevenLabsConfigurationError("missing key")))
-            else:
-                voice_name, voice_description = ELEVENLABS_VOICE_PRESETS[voice_key]
-                await query.edit_message_text(f"Checking whether {voice_name} is available in your ElevenLabs account…")
+            voice_name, voice_description = ELEVENLABS_VOICE_PRESETS[voice_key]
+            voice_id = ELEVENLABS_OFFICIAL_VOICE_IDS.get(voice_key)
+            fallback_used = False
+            if not voice_id:
                 try:
                     voice_id, _ = await asyncio.to_thread(lookup_elevenlabs_voice_id, voice_name)
                 except Exception as exc:
-                    logger.info("ElevenLabs voice lookup failed (%s).", type(exc).__name__)
-                    await query.edit_message_text(
-                        f"Voice lookup failed. {elevenlabs_failure_message(exc)}",
-                        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("« Voice Menu", callback_data="eleven:voices")]]),
+                    logger.warning(
+                        "ElevenLabs custom voice lookup failed for %s (%s); using Adam fallback.",
+                        voice_key,
+                        type(exc).__name__,
                     )
-                    return
-                if voice_id:
-                    context.user_data["elevenlabs_selected_voice_id"] = voice_id
+                    voice_id = None
+                if not voice_id:
+                    voice_id = ELEVENLABS_DEFAULT_VOICE_ID
+                    fallback_used = True
+            if voice_id:
+                context.user_data["elevenlabs_selected_voice_id"] = voice_id
+                if fallback_used:
+                    context.user_data["elevenlabs_selected_voice_key"] = "adam"
+                    await query.edit_message_text(
+                        f"{voice_name} is not available right now; using Adam automatically. Send text to generate speech.",
+                        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("« ElevenLabs Menu", callback_data="eleven:menu")]]),
+                    )
+                else:
                     context.user_data["elevenlabs_selected_voice_key"] = voice_key
                     await query.edit_message_text(
                         f"Selected {voice_name} — {voice_description}. Send text to generate speech.",
                         reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("« ElevenLabs Menu", callback_data="eleven:menu")]]),
                     )
-                else:
-                    await query.edit_message_text(
-                        f"{voice_name} was not found by exact name in the voices available to your ElevenLabs key. Add it to your account or choose another available voice.",
-                        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("« Voice Menu", callback_data="eleven:voices")]]),
-                    )
+            else:
+                # Defensive: fixed fallback should make this branch unreachable.
+                context.user_data["elevenlabs_selected_voice_id"] = ELEVENLABS_DEFAULT_VOICE_ID
+                context.user_data["elevenlabs_selected_voice_key"] = "adam"
+                await query.edit_message_text(
+                    "Using Adam as the default ElevenLabs voice. Send text to generate speech.",
+                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("« ElevenLabs Menu", callback_data="eleven:menu")]]),
+                )
         else:
             await _show_invalid_callback(query)
     elif data.startswith("eleven:style:"):
@@ -2206,13 +2229,9 @@ async def handle_elevenlabs_text(update: Update, context: ContextTypes.DEFAULT_T
     if not ELEVENLABS_API_KEYS:
         await message.reply_text(elevenlabs_failure_message(ElevenLabsConfigurationError("missing key")))
         return
-    voice_id = context.user_data.get("elevenlabs_selected_voice_id")
-    if not voice_id:
-        await message.reply_text(
-            "Choose an available ElevenLabs voice first. For free voice cloning, select Fish Audio from /start.",
-            reply_markup=elevenlabs_menu_keyboard(context.user_data),
-        )
-        return
+    voice_id = context.user_data.get("elevenlabs_selected_voice_id") or ELEVENLABS_DEFAULT_VOICE_ID
+    context.user_data.setdefault("elevenlabs_selected_voice_id", voice_id)
+    context.user_data.setdefault("elevenlabs_selected_voice_key", "adam")
     if len(text) > MAX_TEXT_LENGTH:
         await message.reply_text(
             f"Text too long ({len(text)} characters). Maximum is {MAX_TEXT_LENGTH}."
