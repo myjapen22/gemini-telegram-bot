@@ -78,6 +78,34 @@ ELEVENLABS_USAGE_FILE = Path(
 ELEVENLABS_KEY_LOCK = threading.RLock()
 ELEVENLABS_USAGE_LOCK = threading.Lock()
 ELEVENLABS_ACTIVE_KEY_INDEX = 0
+ELEVENLABS_VOICE_CACHE_TTL_SECONDS = 600
+ELEVENLABS_VOICE_CACHE_LOCK = threading.Lock()
+ELEVENLABS_VOICE_LOOKUP_CACHE: dict[tuple[str, str], tuple[float, str | None]] = {}
+ELEVENLABS_MODEL_CAPABILITY_CACHE: dict[str, tuple[float, bool]] = {}
+
+ELEVENLABS_VOICE_PRESETS = {
+    "su": ("Su", "Calm & Conversational Female"),
+    "yan": ("Yan", "Warm & Young Male"),
+    "htet": ("Htet", "Calm Narrative Male"),
+    "brian": ("Brian", "Deep Resonant Recap Male"),
+    "adam": ("Adam", "Conversational Male"),
+    "rachel": ("Rachel", "Clear Female"),
+}
+
+# These values are per-request controls and v3 audio tags, independent of Gemini's global style state.
+ELEVENLABS_STYLE_PRESETS = {
+    "fast_paced_recap": ("🎬 Fast-Paced Recap", "[excited]", 0.38, 0.18),
+    "suspense_thriller": ("😱 Suspense & Thriller", "[whispers]", 0.34, 0.22),
+    "dramatic_emotional": ("🎭 Dramatic & Emotional", "[sorrowful]", 0.30, 0.28),
+    "action_energetic": ("💥 Action & Energetic", "[shouts]", 0.32, 0.24),
+    "funny_conversational": ("😆 Funny & Conversational", "[mischievously]", 0.46, 0.16),
+    "dark_horror": ("👻 Dark & Horror", "[whispers]", 0.28, 0.30),
+    "local_burmese_street_talk": ("🇲🇲 Local Burmese Street-Talk", "[conversational]", 0.55, 0.10),
+    "epic_cinematic_trailer": ("🔊 Epic & Cinematic Trailer", "[booming]", 0.28, 0.32),
+    "soft_sad_nostalgic": ("🥺 Soft & Sad / Nostalgic", "[softly]", 0.68, 0.08),
+    "satirical_sarcastic": ("😼 Satirical & Sarcastic", "[sarcastic]", 0.40, 0.18),
+}
+DEFAULT_ELEVENLABS_STYLE = "fast_paced_recap"
 
 
 def _utc_usage_period() -> str:
@@ -463,7 +491,7 @@ async def animate_progress(message, base_text: str, progress_state=None, progres
 
 ENGINE_LABELS = {
     "gemini": "Gemini TTS",
-    "elevenlabs": "ElevenLabs Voice Clone & TTS",
+    "elevenlabs": "ElevenLabs Voice & TTS",
     "fish": "Fish Audio Voice Engine",
 }
 
@@ -476,8 +504,13 @@ def active_engine(user_data: dict) -> str:
 def clear_elevenlabs_pending_session(user_data: dict, *, clear_voice_id: bool = False) -> None:
     user_data.pop("elevenlabs_pending_audio", None)
     user_data.pop("elevenlabs_pending_name", None)
+    user_data.pop("elevenlabs_pending_voice_key", None)
     if clear_voice_id:
         user_data.pop("elevenlabs_voice_id", None)
+        user_data.pop("elevenlabs_active_voice_id", None)
+        user_data.pop("elevenlabs_voice_name", None)
+        user_data.pop("elevenlabs_named_voices", None)
+        user_data.pop("elevenlabs_selected_voice_key", None)
 
 
 def select_engine(user_data: dict, engine: str) -> None:
@@ -504,12 +537,76 @@ def welcome_text(engine: str = "gemini") -> str:
 def main_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("Gemini TTS", callback_data="engine:gemini")],
-        [InlineKeyboardButton("ElevenLabs Voice Clone & TTS", callback_data="engine:elevenlabs")],
+        [InlineKeyboardButton("ElevenLabs Voice & TTS (Select Burmese Voices & Styles)", callback_data="engine:elevenlabs")],
         [InlineKeyboardButton("Fish Audio Voice Engine", callback_data="engine:fish")],
         [InlineKeyboardButton("Check Remaining Credits / Usage Stats", callback_data="menu:usage")],
         [InlineKeyboardButton("Help / Guide", callback_data="menu:help")],
         [InlineKeyboardButton("Gemini Voice / Speed / Style Settings", callback_data="menu:settings")],
     ])
+
+
+def elevenlabs_menu_text(user_data: dict) -> str:
+    voice_key = user_data.get("elevenlabs_selected_voice_key")
+    if voice_key in ELEVENLABS_VOICE_PRESETS:
+        voice_name, voice_description = ELEVENLABS_VOICE_PRESETS[voice_key]
+        voice_label = f"{voice_name} — {voice_description}"
+    elif user_data.get("elevenlabs_active_voice_id") or user_data.get("elevenlabs_voice_id"):
+        voice_label = user_data.get("elevenlabs_voice_name", "Saved cloned voice")
+    else:
+        voice_label = "Not selected"
+    style_key = user_data.get("elevenlabs_style_key", DEFAULT_ELEVENLABS_STYLE)
+    style_label = ELEVENLABS_STYLE_PRESETS.get(
+        style_key, ELEVENLABS_STYLE_PRESETS[DEFAULT_ELEVENLABS_STYLE]
+    )[0]
+    return (
+        "ElevenLabs Burmese Voice & TTS\n\n"
+        f"Voice: {voice_label}\n"
+        f"Movie style: {style_label}\n\n"
+        "Choose a voice and delivery style, then send Burmese text. If a named voice is not in your "
+        "ElevenLabs account, the bot will offer to create that preset by cloning an audio sample."
+    )
+
+
+def elevenlabs_menu_keyboard(user_data: dict) -> InlineKeyboardMarkup:
+    keyboard = [
+        [InlineKeyboardButton("🎙 Select a voice", callback_data="eleven:voices")],
+        [InlineKeyboardButton("🎭 Select movie style", callback_data="eleven:styles")],
+        [InlineKeyboardButton("Clone / Replace Voice", callback_data="eleven:clone")],
+        [InlineKeyboardButton("« Main Menu", callback_data="menu:main")],
+    ]
+    if user_data.get("elevenlabs_voice_id"):
+        keyboard.insert(2, [InlineKeyboardButton("Use my saved clone", callback_data="eleven:voice:clone")])
+    return InlineKeyboardMarkup(keyboard)
+
+
+def elevenlabs_voice_keyboard(user_data: dict) -> InlineKeyboardMarkup:
+    selected = user_data.get("elevenlabs_selected_voice_key")
+    presets = list(ELEVENLABS_VOICE_PRESETS.items())
+    keyboard = []
+    for key, (name, description) in presets:
+        prefix = "✓ " if key == selected else ""
+        keyboard.append([InlineKeyboardButton(
+            f"{prefix}{name} — {description}", callback_data=f"eleven:voice:{key}"
+        )])
+    if user_data.get("elevenlabs_voice_id"):
+        keyboard.append([InlineKeyboardButton("Use saved clone", callback_data="eleven:voice:clone")])
+    keyboard.append([InlineKeyboardButton("Clone a voice sample…", callback_data="eleven:clone")])
+    keyboard.append([InlineKeyboardButton("« Back", callback_data="eleven:menu")])
+    return InlineKeyboardMarkup(keyboard)
+
+
+def elevenlabs_style_keyboard(user_data: dict) -> InlineKeyboardMarkup:
+    selected = user_data.get("elevenlabs_style_key", DEFAULT_ELEVENLABS_STYLE)
+    presets = list(ELEVENLABS_STYLE_PRESETS.items())
+    keyboard = []
+    for index in range(0, len(presets), 2):
+        row = []
+        for key, (label, _tag, _stability, _style) in presets[index:index + 2]:
+            prefix = "✓ " if key == selected else ""
+            row.append(InlineKeyboardButton(f"{prefix}{label}", callback_data=f"eleven:style:{key}"))
+        keyboard.append(row)
+    keyboard.append([InlineKeyboardButton("« Back", callback_data="eleven:menu")])
+    return InlineKeyboardMarkup(keyboard)
 
 
 def settings_keyboard() -> InlineKeyboardMarkup:
@@ -653,7 +750,9 @@ def _elevenlabs_should_rotate(error: ElevenLabsAPIError) -> bool:
     return False
 
 
-def _elevenlabs_request(url: str, operation: str, **request_kwargs) -> tuple[object, int]:
+def _elevenlabs_request(
+    url: str, operation: str, *, http_method: str = "POST", **request_kwargs
+) -> tuple[object, int]:
     """Try each configured key once only for auth/quota/key-level throttling errors."""
     global ELEVENLABS_ACTIVE_KEY_INDEX
     keys = list(ELEVENLABS_API_KEYS)
@@ -675,8 +774,12 @@ def _elevenlabs_request(url: str, operation: str, **request_kwargs) -> tuple[obj
                 file_object.seek(0)
         headers = dict(request_kwargs.get("headers", {}) or {})
         headers["xi-api-key"] = keys[key_index]
+        method = http_method.upper()
+        if method not in {"GET", "POST"}:
+            raise ValueError("ElevenLabs requests support only GET and POST here.")
         try:
-            response = requests.post(
+            request = requests.get if method == "GET" else requests.post
+            response = request(
                 url,
                 headers=headers,
                 **{key: value for key, value in request_kwargs.items() if key != "headers"},
@@ -704,22 +807,129 @@ def _elevenlabs_request(url: str, operation: str, **request_kwargs) -> tuple[obj
     raise last_error
 
 
-def _generate_elevenlabs_audio(text: str, voice_id: str) -> tuple[bytes, int]:
+def lookup_elevenlabs_voice_id(voice_name: str) -> tuple[str | None, int]:
+    """Resolve an exact account voice name through the provider's non-billing catalog API."""
+    normalized_name = voice_name.strip().casefold()
+    keys = list(ELEVENLABS_API_KEYS)
+    if not keys:
+        raise ElevenLabsConfigurationError(
+            "Add ELEVENLABS_API_KEYS or ELEVENLABS_API_KEY in the Render Environment."
+        )
+    with ELEVENLABS_KEY_LOCK:
+        start_index = ELEVENLABS_ACTIVE_KEY_INDEX % len(keys)
+    start_key_id = _elevenlabs_key_id(keys[start_index])
+    cache_key = (start_key_id, normalized_name)
+    now = time.monotonic()
+    with ELEVENLABS_VOICE_CACHE_LOCK:
+        cached = ELEVENLABS_VOICE_LOOKUP_CACHE.get(cache_key)
+        if cached and cached[0] > now:
+            return cached[1], start_index
+
+    response, key_index = _elevenlabs_request(
+        "https://api.elevenlabs.io/v2/voices",
+        "voice catalog",
+        http_method="GET",
+        params={"search": voice_name, "page_size": 100},
+        timeout=(10, 30),
+    )
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise RuntimeError("ElevenLabs returned an unreadable voice catalog response.") from exc
+    voices = payload.get("voices", []) if isinstance(payload, dict) else []
+    voice_id = next(
+        (
+            voice.get("voice_id")
+            for voice in voices
+            if isinstance(voice, dict)
+            and str(voice.get("name", "")).strip().casefold() == normalized_name
+            and isinstance(voice.get("voice_id"), str)
+            and voice["voice_id"].strip()
+        ),
+        None,
+    )
+    key_id = _elevenlabs_key_id(keys[key_index])
+    with ELEVENLABS_VOICE_CACHE_LOCK:
+        ELEVENLABS_VOICE_LOOKUP_CACHE[(key_id, normalized_name)] = (
+            time.monotonic() + ELEVENLABS_VOICE_CACHE_TTL_SECONDS,
+            voice_id.strip() if voice_id else None,
+        )
+    return (voice_id.strip() if voice_id else None), key_index
+
+
+def elevenlabs_model_supports_style(model_id: str) -> bool:
+    """Use the model capability metadata; v3 audio tags remain available independently."""
+    now = time.monotonic()
+    with ELEVENLABS_VOICE_CACHE_LOCK:
+        cached = ELEVENLABS_MODEL_CAPABILITY_CACHE.get(model_id)
+        if cached and cached[0] > now:
+            return cached[1]
+    try:
+        response, _ = _elevenlabs_request(
+            "https://api.elevenlabs.io/v1/models",
+            "model capabilities",
+            http_method="GET",
+            timeout=(10, 30),
+        )
+        models = response.json()
+        supports_style = isinstance(models, list) and any(
+            isinstance(model, dict)
+            and model.get("model_id") == model_id
+            and model.get("can_use_style") is True
+            for model in models
+        )
+    except Exception as exc:
+        logger.info("ElevenLabs model capability lookup unavailable (%s); omitting numeric style control.", type(exc).__name__)
+        supports_style = False
+    with ELEVENLABS_VOICE_CACHE_LOCK:
+        ELEVENLABS_MODEL_CAPABILITY_CACHE[model_id] = (
+            time.monotonic() + ELEVENLABS_VOICE_CACHE_TTL_SECONDS,
+            supports_style,
+        )
+    return supports_style
+
+
+def _elevenlabs_style_settings(style_key: str) -> tuple[str, float, float]:
+    _, audio_tag, stability, style = ELEVENLABS_STYLE_PRESETS.get(
+        style_key, ELEVENLABS_STYLE_PRESETS[DEFAULT_ELEVENLABS_STYLE]
+    )
+    return audio_tag, stability, style
+
+
+def elevenlabs_request_character_count(text: str, style_key: str) -> int:
     cleaned_text = normalize_burmese_clone_text(text)
+    chunks = split_text_for_tts(cleaned_text)
+    audio_tag, _, _ = _elevenlabs_style_settings(style_key)
+    return sum(len(f"{audio_tag} {chunk}") for chunk in chunks)
+
+
+def _generate_elevenlabs_audio(
+    text: str, voice_id: str, style_key: str = DEFAULT_ELEVENLABS_STYLE,
+    *, supports_style: bool | None = None,
+) -> tuple[bytes, int]:
+    cleaned_text = normalize_burmese_clone_text(text)
+    audio_tag, stability, style = _elevenlabs_style_settings(style_key)
+    tagged_text = f"{audio_tag} {cleaned_text}"
+    if supports_style is None:
+        supports_style = elevenlabs_model_supports_style(ELEVENLABS_TTS_MODEL)
+    voice_settings = {"stability": stability}
+    if supports_style:
+        voice_settings["style"] = style
     response, key_index = _elevenlabs_request(
         f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}",
         "tts",
         params={"output_format": "mp3_44100_128"},
         json={
-            "text": cleaned_text,
+            "text": tagged_text,
             "model_id": ELEVENLABS_TTS_MODEL,
             "language_code": "my",
+            "voice_settings": voice_settings,
         },
         timeout=(15, 120),
     )
     if not response.content:
         raise RuntimeError("ElevenLabs returned an empty audio file.")
-    record_elevenlabs_usage(ELEVENLABS_API_KEYS[key_index], len(cleaned_text))
+    record_elevenlabs_usage(ELEVENLABS_API_KEYS[key_index], len(tagged_text))
     return response.content, key_index
 
 
@@ -734,19 +944,22 @@ def transcode_elevenlabs_sample(source_path: Path, target_path: Path) -> None:
         raise RuntimeError("Audio conversion produced an empty MP3 sample.")
 
 
-def create_elevenlabs_voice(sample_path: Path) -> tuple[str, bool]:
+def create_elevenlabs_voice(sample_path: Path, voice_name: str | None = None) -> tuple[str, bool]:
     if not ELEVENLABS_API_KEYS:
         raise ElevenLabsConfigurationError(
             "Add ELEVENLABS_API_KEYS or ELEVENLABS_API_KEY in the Render Environment."
         )
     mp3_path = sample_path.with_name("elevenlabs-reference.mp3")
     transcode_elevenlabs_sample(sample_path, mp3_path)
+    clone_name = voice_name.strip() if voice_name else ""
+    if not clone_name:
+        clone_name = f"Telegram Burmese clone {int(time.time() * 1000)}"
     try:
         with mp3_path.open("rb") as sample_file:
             response, _ = _elevenlabs_request(
                 "https://api.elevenlabs.io/v1/voices/add",
                 "voice clone",
-                data={"name": f"Telegram Burmese clone {int(time.time() * 1000)}"},
+                data={"name": clone_name[:64]},
                 files={"files": (mp3_path.name, sample_file, "audio/mpeg")},
                 timeout=(15, 120),
             )
@@ -763,7 +976,8 @@ def create_elevenlabs_voice(sample_path: Path) -> tuple[str, bool]:
 
 
 def compile_elevenlabs_to_mp3(
-    text: str, voice_id: str, progress_callback=None
+    text: str, voice_id: str, progress_callback=None,
+    style_key: str = DEFAULT_ELEVENLABS_STYLE,
 ) -> tuple[Path, int]:
     cleaned_text = normalize_burmese_clone_text(text)
     chunks = split_text_for_tts(cleaned_text)
@@ -772,11 +986,14 @@ def compile_elevenlabs_to_mp3(
     master_dir = Path(tempfile.mkdtemp(prefix="telegram-elevenlabs-"))
     segment_paths: list[Path] = []
     last_key_index = 0
+    supports_style = elevenlabs_model_supports_style(ELEVENLABS_TTS_MODEL)
     try:
         for index, chunk in enumerate(chunks, start=1):
             if index > 1 and TTS_INTER_SEGMENT_DELAY_SECONDS > 0:
                 time.sleep(TTS_INTER_SEGMENT_DELAY_SECONDS)
-            audio_bytes, last_key_index = _generate_elevenlabs_audio(chunk, voice_id)
+            audio_bytes, last_key_index = _generate_elevenlabs_audio(
+                chunk, voice_id, style_key, supports_style=supports_style
+            )
             segment_path = master_dir / f"segment_{index:04d}.mp3"
             segment_path.write_bytes(audio_bytes)
             segment_paths.append(segment_path)
@@ -1538,15 +1755,24 @@ def begin_fish_clone_setup(user_data: dict) -> str:
     return fish_clone_prompt()
 
 
-def begin_elevenlabs_clone_setup(user_data: dict) -> str:
+def begin_elevenlabs_clone_setup(user_data: dict, voice_name: str | None = None) -> str:
     select_engine(user_data, "elevenlabs")
     if not ELEVENLABS_API_KEYS:
         user_data.pop("elevenlabs_pending_audio", None)
+        user_data.pop("elevenlabs_pending_name", None)
+        user_data.pop("elevenlabs_pending_voice_key", None)
         return elevenlabs_failure_message(ElevenLabsConfigurationError("missing key"))
     user_data["elevenlabs_pending_audio"] = True
-    user_data.pop("elevenlabs_pending_name", None)
+    if voice_name:
+        preset = ELEVENLABS_VOICE_PRESETS.get(voice_name.casefold())
+        user_data["elevenlabs_pending_name"] = preset[0] if preset else voice_name
+        user_data["elevenlabs_pending_voice_key"] = voice_name.casefold() if preset else None
+    else:
+        user_data.pop("elevenlabs_pending_name", None)
+        user_data.pop("elevenlabs_pending_voice_key", None)
+    desired_voice = f"Preset: {voice_name}. " if voice_name else ""
     return (
-        "ElevenLabs Instant Voice Clone အတွက် ကိုယ်ပိုင်အသံ သို့မဟုတ် clone လုပ်ခွင့်ရထားသော "
+        f"{desired_voice}ElevenLabs Instant Voice Clone အတွက် ကိုယ်ပိုင်အသံ သို့မဟုတ် clone လုပ်ခွင့်ရထားသော "
         "အသံ၏ 10–180 စက္ကန့် sample ပို့ပါ။ ပိုကောင်းသော clone အတွက် ဆူညံသံမရှိ၊ "
         "တစ်ယောက်တည်း တည်ငြိမ်စွာပြောထားသော 1–2 မိနစ်ကို အကြံပြုပါသည်။ Sample ကို ElevenLabs သို့ "
         "ပို့ပြီး account ထဲတွင် voice အသစ်တစ်ခု ဖန်တီးမည်ဖြစ်သည်။ ထိုအသံကို clone လုပ်ရန် "
@@ -1559,7 +1785,7 @@ def help_guide_text() -> str:
     return (
         "<b>အသုံးပြုပုံ</b>\n"
         "• Gemini TTS: Gemini 30-voice, style, speed နှင့် single/multi-speaker များကို အသုံးပြုပါ။\n"
-        "• ElevenLabs: Eleven v3 ဖြင့် Burmese TTS; Voice Clone ရွေးပြီး အသံ sample တင်ကာ ပြီးလျှင် text ပို့ပါ။ Instant Voice Cloning အတွက် Starter plan သို့မဟုတ် အထက်လိုအပ်သည်။\n"
+        "• ElevenLabs: voice နှင့် movie style ကိုရွေးပြီး Burmese text ပို့ပါ။ Preset မရှိပါက ခွင့်ပြုချက်ရှိသော sample ဖြင့် ထိုအမည်အောက် clone ပြုလုပ်နိုင်သည်။ Instant Voice Cloning အတွက် Starter plan သို့မဟုတ် အထက်လိုအပ်သည်။\n"
         "• Fish Audio: အသံနမူနာနှင့် တိကျသော transcript ပေးပါ။ Voice note ကို စာသားအဖြစ် ပြောင်းပြီးမှ clone အသံဖြင့် ပြန်ဖန်တီးမည်။\n"
         "• Usage Stats သည် ElevenLabs အသုံးပြုမှု၏ bot-local estimate သာဖြစ်ပြီး provider ၏ real-time balance မဟုတ်ပါ။\n"
         "• /start သည် မီနူးကို ပြန်ဖွင့်သည်။ /clonevoice နှင့် /cancelclone legacy command များလည်း အလုပ်လုပ်နေဆဲဖြစ်သည်။"
@@ -1777,9 +2003,22 @@ async def handle_elevenlabs_clone_audio(
             raise ValueError(f"The downloaded audio exceeds the {VOICE_CLONE_MAX_UPLOAD_MB} MB limit.")
         measured_duration = await asyncio.to_thread(probe_audio_duration, source_path)
         validate_elevenlabs_sample_duration(measured_duration)
-        voice_id, requires_verification = await asyncio.to_thread(create_elevenlabs_voice, source_path)
+        pending_name = context.user_data.get("elevenlabs_pending_name")
+        pending_voice_key = context.user_data.get("elevenlabs_pending_voice_key")
+        voice_id, requires_verification = await asyncio.to_thread(
+            create_elevenlabs_voice, source_path, pending_name
+        )
         context.user_data["elevenlabs_voice_id"] = voice_id
+        context.user_data["elevenlabs_active_voice_id"] = voice_id
+        context.user_data["elevenlabs_voice_name"] = pending_name or "Saved cloned voice"
+        if pending_voice_key in ELEVENLABS_VOICE_PRESETS:
+            context.user_data.setdefault("elevenlabs_named_voices", {})[pending_voice_key] = voice_id
+            context.user_data["elevenlabs_selected_voice_key"] = pending_voice_key
+        else:
+            context.user_data.pop("elevenlabs_selected_voice_key", None)
         context.user_data.pop("elevenlabs_pending_audio", None)
+        context.user_data.pop("elevenlabs_pending_name", None)
+        context.user_data.pop("elevenlabs_pending_voice_key", None)
         if requires_verification:
             await status_message.edit_text(
                 "ElevenLabs clone တင်ပြီးပါပြီ၊ သို့သော် provider verification လိုအပ်နိုင်သည်။ "
@@ -1932,7 +2171,6 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 welcome_text("gemini"), reply_markup=main_menu_keyboard(), parse_mode="HTML"
             )
         elif engine == "elevenlabs":
-            voice_id = context.user_data.get("elevenlabs_voice_id")
             if not ELEVENLABS_API_KEYS:
                 await query.edit_message_text(
                     elevenlabs_failure_message(ElevenLabsConfigurationError("missing key")),
@@ -1940,20 +2178,10 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                         [InlineKeyboardButton("« Main Menu", callback_data="menu:main")]
                     ]),
                 )
-            elif voice_id:
-                await query.edit_message_text(
-                    "ElevenLabs TTS အသင့်ဖြစ်ပါသည်။ မြန်မာစာသားပို့၍ clone voice ဖြင့် အသံဖန်တီးပါ။",
-                    reply_markup=InlineKeyboardMarkup([
-                        [InlineKeyboardButton("Clone / Replace Voice", callback_data="eleven:clone")],
-                        [InlineKeyboardButton("« Main Menu", callback_data="menu:main")],
-                    ]),
-                )
             else:
                 await query.edit_message_text(
-                    begin_elevenlabs_clone_setup(context.user_data),
-                    reply_markup=InlineKeyboardMarkup([
-                        [InlineKeyboardButton("« Main Menu", callback_data="menu:main")]
-                    ]),
+                    elevenlabs_menu_text(context.user_data),
+                    reply_markup=elevenlabs_menu_keyboard(context.user_data),
                 )
         else:
             if context.user_data.get("voice_clone_sample_path") and context.user_data.get("voice_clone_transcript"):
@@ -1971,11 +2199,103 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                         [InlineKeyboardButton("« Main Menu", callback_data="menu:main")]
                     ]),
                 )
+    elif data == "eleven:menu":
+        await query.edit_message_text(
+            elevenlabs_menu_text(context.user_data),
+            reply_markup=elevenlabs_menu_keyboard(context.user_data),
+        )
+    elif data == "eleven:voices":
+        await query.edit_message_text(
+            "Choose a named ElevenLabs voice. The descriptions are guidance labels; the exact voice must be available in your account. If it is not, upload a sample to create that preset by cloning.",
+            reply_markup=elevenlabs_voice_keyboard(context.user_data),
+        )
+    elif data == "eleven:styles":
+        await query.edit_message_text(
+            "Choose a movie delivery style. Stability and the model-supported style value are sent per request; the bracketed Eleven v3 audio tag gives the performance cue.",
+            reply_markup=elevenlabs_style_keyboard(context.user_data),
+        )
+    elif data.startswith("eleven:voice:"):
+        voice_key = data.removeprefix("eleven:voice:")
+        if voice_key == "clone":
+            saved_voice_id = context.user_data.get("elevenlabs_voice_id")
+            if saved_voice_id:
+                context.user_data["elevenlabs_active_voice_id"] = saved_voice_id
+                context.user_data.pop("elevenlabs_selected_voice_key", None)
+                context.user_data["elevenlabs_voice_name"] = "Saved cloned voice"
+                await query.edit_message_text(
+                    elevenlabs_menu_text(context.user_data),
+                    reply_markup=elevenlabs_menu_keyboard(context.user_data),
+                )
+            else:
+                await query.edit_message_text(
+                    begin_elevenlabs_clone_setup(context.user_data),
+                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("« Voice Menu", callback_data="eleven:voices")]]),
+                )
+        elif voice_key in ELEVENLABS_VOICE_PRESETS and data == f"eleven:voice:{voice_key}":
+            if not ELEVENLABS_API_KEYS:
+                await query.edit_message_text(elevenlabs_failure_message(ElevenLabsConfigurationError("missing key")))
+            else:
+                saved_voice_id = context.user_data.get("elevenlabs_named_voices", {}).get(voice_key)
+                if saved_voice_id:
+                    voice_id = saved_voice_id
+                else:
+                    await query.edit_message_text(
+                        f"Checking whether {ELEVENLABS_VOICE_PRESETS[voice_key][0]} is available in your ElevenLabs account…"
+                    )
+                    try:
+                        voice_id, _ = await asyncio.to_thread(
+                            lookup_elevenlabs_voice_id, ELEVENLABS_VOICE_PRESETS[voice_key][0]
+                        )
+                    except Exception as exc:
+                        logger.info("ElevenLabs voice lookup failed (%s).", type(exc).__name__)
+                        await query.edit_message_text(
+                            f"Voice lookup failed. {elevenlabs_failure_message(exc)}",
+                            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("« Voice Menu", callback_data="eleven:voices")]]),
+                        )
+                        return
+                if voice_id:
+                    context.user_data["elevenlabs_active_voice_id"] = voice_id
+                    context.user_data["elevenlabs_selected_voice_key"] = voice_key
+                    context.user_data["elevenlabs_voice_name"] = ELEVENLABS_VOICE_PRESETS[voice_key][0]
+                    await query.edit_message_text(
+                        f"Selected {ELEVENLABS_VOICE_PRESETS[voice_key][0]} — {ELEVENLABS_VOICE_PRESETS[voice_key][1]}. Send Burmese text to generate speech.",
+                        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("« ElevenLabs Menu", callback_data="eleven:menu")]]),
+                    )
+                else:
+                    await query.edit_message_text(
+                        f"{ELEVENLABS_VOICE_PRESETS[voice_key][0]} was not found by exact name in the voices available to your ElevenLabs key. The label is not a built-in voice ID. Upload an authorized 10–180 second sample to create this preset as a clone, or choose another voice.",
+                        reply_markup=InlineKeyboardMarkup([
+                            [InlineKeyboardButton("Clone sample as this preset", callback_data=f"eleven:clone:{voice_key}")],
+                            [InlineKeyboardButton("« Voice Menu", callback_data="eleven:voices")],
+                        ]),
+                    )
+        else:
+            await _show_invalid_callback(query)
+    elif data.startswith("eleven:clone:"):
+        voice_key = data.removeprefix("eleven:clone:")
+        if voice_key in ELEVENLABS_VOICE_PRESETS and data == f"eleven:clone:{voice_key}":
+            await query.edit_message_text(
+                begin_elevenlabs_clone_setup(context.user_data, voice_key),
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("« Voice Menu", callback_data="eleven:voices")]]),
+            )
+        else:
+            await _show_invalid_callback(query)
+    elif data.startswith("eleven:style:"):
+        style_key = data.removeprefix("eleven:style:")
+        if style_key in ELEVENLABS_STYLE_PRESETS and data == f"eleven:style:{style_key}":
+            context.user_data["elevenlabs_style_key"] = style_key
+            label, tag, stability, style = ELEVENLABS_STYLE_PRESETS[style_key]
+            await query.edit_message_text(
+                f"Selected {label}. Stability: {stability:.2f}; style value: {style:.2f} when supported by the configured model; audio tag: {tag}.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("« ElevenLabs Menu", callback_data="eleven:menu")]]),
+            )
+        else:
+            await _show_invalid_callback(query)
     elif data == "eleven:clone":
         await query.edit_message_text(
             begin_elevenlabs_clone_setup(context.user_data),
             reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("« Main Menu", callback_data="menu:main")]
+                [InlineKeyboardButton("« ElevenLabs Menu", callback_data="eleven:menu")]
             ]),
         )
     elif data == "fish:clone":
@@ -2087,9 +2407,12 @@ async def handle_elevenlabs_text(update: Update, context: ContextTypes.DEFAULT_T
     if not ELEVENLABS_API_KEYS:
         await message.reply_text(elevenlabs_failure_message(ElevenLabsConfigurationError("missing key")))
         return
-    voice_id = context.user_data.get("elevenlabs_voice_id")
+    voice_id = context.user_data.get("elevenlabs_active_voice_id") or context.user_data.get("elevenlabs_voice_id")
     if not voice_id:
-        await message.reply_text(begin_elevenlabs_clone_setup(context.user_data))
+        await message.reply_text(
+            "Choose an ElevenLabs voice first, or start voice cloning from /start.",
+            reply_markup=elevenlabs_menu_keyboard(context.user_data),
+        )
         return
     if len(text) > MAX_TEXT_LENGTH:
         await message.reply_text(
@@ -2107,7 +2430,8 @@ async def handle_elevenlabs_text(update: Update, context: ContextTypes.DEFAULT_T
     if not chunks:
         await message.reply_text("Please send non-empty text to generate speech.")
         return
-    request_characters = sum(len(chunk) for chunk in chunks)
+    style_key = context.user_data.get("elevenlabs_style_key", DEFAULT_ELEVENLABS_STYLE)
+    request_characters = elevenlabs_request_character_count(spoken_text, style_key)
     status_message = await message.reply_text(
         f"ElevenLabs Eleven v3 TTS generating… {progress_bar(5)}"
     )
@@ -2128,7 +2452,7 @@ async def handle_elevenlabs_text(update: Update, context: ContextTypes.DEFAULT_T
     try:
         await message.chat.send_action(ChatAction.UPLOAD_DOCUMENT)
         audio_path, active_index = await asyncio.to_thread(
-            compile_elevenlabs_to_mp3, spoken_text, voice_id, record_segment_progress
+            compile_elevenlabs_to_mp3, spoken_text, voice_id, record_segment_progress, style_key
         )
         progress_task.cancel()
         await asyncio.gather(progress_task, return_exceptions=True)
@@ -2137,19 +2461,24 @@ async def handle_elevenlabs_text(update: Update, context: ContextTypes.DEFAULT_T
             voice_note_path = await asyncio.to_thread(convert_to_voice_note, audio_path)
         except Exception:
             logger.info("ElevenLabs voice-note conversion unavailable; MP3 delivery will continue.")
+        report = elevenlabs_usage_report(request_characters, active_index)
+        voice_name = context.user_data.get("elevenlabs_voice_name", "ElevenLabs Burmese voice")
+        style_name = ELEVENLABS_STYLE_PRESETS.get(
+            style_key, ELEVENLABS_STYLE_PRESETS[DEFAULT_ELEVENLABS_STYLE]
+        )[0]
+        audio_caption = f"{voice_name} — {style_name}\n\n{report}"
         if voice_note_path:
             try:
                 with voice_note_path.open("rb") as voice_file:
-                    await message.reply_voice(voice=voice_file, caption="ElevenLabs Burmese voice clone")
+                    await message.reply_voice(voice=voice_file, caption=audio_caption)
             except Exception:
                 logger.info("ElevenLabs voice-note upload unavailable; MP3 delivery will continue.")
         with audio_path.open("rb") as audio_file:
             await message.reply_document(
                 document=audio_file,
                 filename="elevenlabs-voiceover.mp3",
-                caption="ElevenLabs Eleven v3 Burmese TTS",
+                caption=audio_caption,
             )
-        report = elevenlabs_usage_report(request_characters, active_index)
         await status_message.edit_text(f"ElevenLabs audio ပို့ပြီးပါပြီ။ {progress_bar(100)}\n\n{report}")
     except Exception as exc:
         if progress_task:

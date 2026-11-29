@@ -162,6 +162,22 @@ class ElevenLabsRotationTests(unittest.TestCase):
         self.assertNotIn("key-one", str(raised.exception))
         self.assertEqual(raised.exception.error_code, "invalid_api_key")
 
+    def test_get_catalog_rotates_after_invalid_key(self):
+        with patch.object(
+            bot.requests,
+            "get",
+            side_effect=[
+                response(401, {"detail": {"status": "invalid_api_key", "message": "Invalid key"}}),
+                response(200, {"voices": []}, b""),
+            ],
+        ) as get:
+            result, index = bot._elevenlabs_request(
+                "https://example.test/voices", "voice catalog", http_method="GET"
+            )
+        self.assertTrue(result.ok)
+        self.assertEqual(index, 1)
+        self.assertEqual(get.call_args_list[1].kwargs["headers"]["xi-api-key"], "key-two")
+
 
 class ElevenLabsProviderTests(unittest.TestCase):
     def setUp(self):
@@ -173,6 +189,10 @@ class ElevenLabsProviderTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             usage_path = Path(temp) / "usage.json"
             with patch.object(bot, "ELEVENLABS_USAGE_FILE", usage_path), patch.object(
+                bot.requests, "get", return_value=response(
+                    200, [{"model_id": "eleven_v3", "can_use_style": True}], b""
+                )
+            ), patch.object(
                 bot.requests, "post", return_value=response(200, {}, b"mp3-bytes")
             ) as post:
                 audio, index = bot._generate_elevenlabs_audio("မင်္ဂလာပါ။", "voice-123")
@@ -182,13 +202,23 @@ class ElevenLabsProviderTests(unittest.TestCase):
             self.assertEqual(args[0], "https://api.elevenlabs.io/v1/text-to-speech/voice-123")
             self.assertEqual(kwargs["headers"]["xi-api-key"], "key-one")
             self.assertEqual(kwargs["params"], {"output_format": "mp3_44100_128"})
-            self.assertEqual(kwargs["json"]["text"], "မင်္ဂလာပါ။")
+            self.assertEqual(kwargs["json"]["text"], "[excited] မင်္ဂလာပါ။")
             self.assertEqual(kwargs["json"]["model_id"], "eleven_v3")
             self.assertEqual(kwargs["json"]["language_code"], "my")
+            self.assertEqual(kwargs["json"]["voice_settings"], {"stability": 0.38, "style": 0.18})
             self.assertEqual(kwargs["timeout"], (15, 120))
             saved = __import__("json").loads(usage_path.read_text(encoding="utf-8"))
-            self.assertEqual(sum(saved["keys"].values()), len("မင်္ဂလာပါ။"))
+            self.assertEqual(sum(saved["keys"].values()), len("[excited] မင်္ဂလာပါ။"))
             self.assertNotIn("key-one", usage_path.read_text(encoding="utf-8"))
+
+    def test_style_is_omitted_when_model_metadata_says_it_is_unsupported(self):
+        with patch.object(bot, "elevenlabs_model_supports_style", return_value=False), patch.object(
+            bot.requests, "post", return_value=response(200, {}, b"audio")
+        ) as post:
+            bot._generate_elevenlabs_audio("ဟယ်လို", "voice-123", "dark_horror")
+        payload = post.call_args.kwargs["json"]
+        self.assertEqual(payload["text"], "[whispers] ဟယ်လို")
+        self.assertEqual(payload["voice_settings"], {"stability": 0.28})
 
     def test_voice_clone_uses_multipart_api_and_returns_voice_id(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -202,13 +232,13 @@ class ElevenLabsProviderTests(unittest.TestCase):
             with patch.object(bot, "transcode_elevenlabs_sample", side_effect=transcode), patch.object(
                 bot.requests, "post", return_value=response(200, payload, b"")
             ) as post:
-                voice_id, verification = bot.create_elevenlabs_voice(sample)
+                voice_id, verification = bot.create_elevenlabs_voice(sample, "Brian")
             self.assertEqual(voice_id, "voice-abc")
             self.assertFalse(verification)
             self.assertEqual(post.call_args.args[0], "https://api.elevenlabs.io/v1/voices/add")
             self.assertEqual(post.call_args.kwargs["headers"]["xi-api-key"], "key-one")
             self.assertIn("files", post.call_args.kwargs["files"])
-            self.assertIn("Telegram Burmese clone", post.call_args.kwargs["data"]["name"])
+            self.assertEqual(post.call_args.kwargs["data"]["name"], "Brian")
             self.assertFalse((Path(temp) / "elevenlabs-reference.mp3").exists())
 
     def test_usage_report_is_local_and_labels_estimates_not_live_balances(self):
@@ -227,6 +257,10 @@ class ElevenLabsProviderTests(unittest.TestCase):
 
 
 class ElevenLabsMenuTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        bot.ELEVENLABS_VOICE_LOOKUP_CACHE.clear()
+        bot.ELEVENLABS_MODEL_CAPABILITY_CACHE.clear()
+
     async def test_start_shows_all_requested_engine_and_help_options(self):
         message = FakeMessage("/start")
         await bot.start_command(owner_update(message), SimpleNamespace(user_data={}))
@@ -235,7 +269,7 @@ class ElevenLabsMenuTests(unittest.IsolatedAsyncioTestCase):
         buttons = [button for row in kwargs["reply_markup"].inline_keyboard for button in row]
         button_text = {button.text for button in buttons}
         self.assertIn("Gemini TTS", button_text)
-        self.assertIn("ElevenLabs Voice Clone & TTS", button_text)
+        self.assertIn("ElevenLabs Voice & TTS (Select Burmese Voices & Styles)", button_text)
         self.assertIn("Fish Audio Voice Engine", button_text)
         self.assertIn("Check Remaining Credits / Usage Stats", button_text)
         self.assertIn("Help / Guide", button_text)
@@ -258,30 +292,137 @@ class ElevenLabsMenuTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(clone_dir.exists())
             self.assertIn("Gemini TTS", callback.edits[0][0])
 
-    async def test_selecting_elevenlabs_starts_clone_onboarding_with_plan_notice(self):
+    async def test_selecting_elevenlabs_opens_voice_and_style_menu_without_forcing_clone(self):
         callback = FakeCallback("engine:elevenlabs")
         with patch.object(bot, "ELEVENLABS_API_KEYS", ["key-one"]):
             user_data = {}
             await bot.callback_handler(owner_update(callback_query=callback), SimpleNamespace(user_data=user_data))
         self.assertEqual(user_data["active_tts_engine"], "elevenlabs")
+        self.assertNotIn("elevenlabs_pending_audio", user_data)
+        self.assertIn("Select a voice", " ".join(
+            button.text for row in callback.edits[0][1]["reply_markup"].inline_keyboard for button in row
+        ))
+
+    async def test_voice_and_style_menus_include_all_requested_presets(self):
+        voice_callback = FakeCallback("eleven:voices")
+        style_callback = FakeCallback("eleven:styles")
+        context = SimpleNamespace(user_data={"active_tts_engine": "elevenlabs"})
+        await bot.callback_handler(owner_update(callback_query=voice_callback), context)
+        await bot.callback_handler(owner_update(callback_query=style_callback), context)
+        voice_buttons = [b for row in voice_callback.edits[0][1]["reply_markup"].inline_keyboard for b in row]
+        style_buttons = [b for row in style_callback.edits[0][1]["reply_markup"].inline_keyboard for b in row]
+        voice_text = " ".join(button.text for button in voice_buttons)
+        style_text = " ".join(button.text for button in style_buttons)
+        for name, description in bot.ELEVENLABS_VOICE_PRESETS.values():
+            self.assertIn(name, voice_text)
+            self.assertIn(description, voice_text)
+        for label, _tag, _stability, _style in bot.ELEVENLABS_STYLE_PRESETS.values():
+            self.assertIn(label, style_text)
+
+    async def test_preset_voice_resolves_exact_name_and_stores_selection_per_user(self):
+        callback = FakeCallback("eleven:voice:brian")
+        user_data = {"active_tts_engine": "elevenlabs"}
+        catalog = {"voices": [{"name": "Brian", "voice_id": "brian-account-id"}]}
+        with patch.object(bot, "ELEVENLABS_API_KEYS", ["key-one"]), patch.object(
+            bot.requests, "get", return_value=response(200, catalog, b"")
+        ) as get:
+            await bot.callback_handler(owner_update(callback_query=callback), SimpleNamespace(user_data=user_data))
+        self.assertEqual(user_data["elevenlabs_active_voice_id"], "brian-account-id")
+        self.assertEqual(user_data["elevenlabs_selected_voice_key"], "brian")
+        self.assertEqual(user_data["elevenlabs_voice_name"], "Brian")
+        self.assertEqual(get.call_args.args[0], "https://api.elevenlabs.io/v2/voices")
+
+    async def test_missing_named_voice_offers_a_preset_specific_clone_path(self):
+        callback = FakeCallback("eleven:voice:brian")
+        user_data = {"active_tts_engine": "elevenlabs"}
+        with patch.object(bot, "ELEVENLABS_API_KEYS", ["key-one"]), patch.object(
+            bot.requests, "get", return_value=response(200, {"voices": []}, b"")
+        ):
+            await bot.callback_handler(owner_update(callback_query=callback), SimpleNamespace(user_data=user_data))
+        markup = callback.edits[-1][1]["reply_markup"].inline_keyboard
+        self.assertIn("not found", callback.edits[-1][0])
+        self.assertEqual(markup[0][0].callback_data, "eleven:clone:brian")
+        clone_callback = FakeCallback("eleven:clone:brian")
+        with patch.object(bot, "ELEVENLABS_API_KEYS", ["key-one"]):
+            await bot.callback_handler(owner_update(callback_query=clone_callback), SimpleNamespace(user_data=user_data))
         self.assertTrue(user_data["elevenlabs_pending_audio"])
-        self.assertIn("Starter plan", callback.edits[0][0])
-        self.assertIn("ခွင့်ပြုချက်", callback.edits[0][0])
+        self.assertEqual(user_data["elevenlabs_pending_name"], "Brian")
+        self.assertEqual(user_data["elevenlabs_pending_voice_key"], "brian")
+
+    async def test_style_selection_is_per_user_and_shows_selected_controls(self):
+        callback = FakeCallback("eleven:style:dark_horror")
+        user_data = {"active_tts_engine": "elevenlabs"}
+        await bot.callback_handler(owner_update(callback_query=callback), SimpleNamespace(user_data=user_data))
+        self.assertEqual(user_data["elevenlabs_style_key"], "dark_horror")
+        self.assertIn("[whispers]", callback.edits[-1][0])
+        self.assertIn("0.28", callback.edits[-1][0])
+
+    def test_cancelclone_clears_named_voice_ids_but_keeps_style_preference(self):
+        user_data = {
+            "elevenlabs_pending_audio": True,
+            "elevenlabs_pending_name": "Brian",
+            "elevenlabs_voice_id": "clone-id",
+            "elevenlabs_active_voice_id": "clone-id",
+            "elevenlabs_voice_name": "Brian",
+            "elevenlabs_named_voices": {"brian": "clone-id"},
+            "elevenlabs_selected_voice_key": "brian",
+            "elevenlabs_style_key": "dark_horror",
+        }
+        bot.clear_elevenlabs_pending_session(user_data, clear_voice_id=True)
+        self.assertEqual(user_data, {"elevenlabs_style_key": "dark_horror"})
+
+    def test_voice_lookup_is_cached_and_matches_exact_display_name(self):
+        bot.ELEVENLABS_VOICE_LOOKUP_CACHE.clear()
+        catalog = {"voices": [
+            {"name": "Brian Alternate", "voice_id": "wrong-id"},
+            {"name": "Brian", "voice_id": "right-id"},
+        ]}
+        with patch.object(bot, "ELEVENLABS_API_KEYS", ["key-one"]), patch.object(
+            bot.requests, "get", return_value=response(200, catalog, b"")
+        ) as get:
+            self.assertEqual(bot.lookup_elevenlabs_voice_id("Brian"), ("right-id", 0))
+            self.assertEqual(bot.lookup_elevenlabs_voice_id("Brian"), ("right-id", 0))
+        get.assert_called_once()
+
+    def test_style_character_estimate_includes_audio_tags(self):
+        self.assertEqual(
+            bot.elevenlabs_request_character_count("မင်္ဂလာပါ", "fast_paced_recap"),
+            len("[excited] မင်္ဂလာပါ"),
+        )
 
     async def test_elevenlabs_text_sends_mp3_and_usage_breakdown(self):
         message = FakeMessage("မင်္ဂလာပါ")
-        user_data = {"active_tts_engine": "elevenlabs", "elevenlabs_voice_id": "voice-abc"}
+        user_data = {
+            "active_tts_engine": "elevenlabs",
+            "elevenlabs_voice_id": "old-clone-id",
+            "elevenlabs_active_voice_id": "voice-abc",
+            "elevenlabs_voice_name": "Brian",
+            "elevenlabs_style_key": "dark_horror",
+        }
         with tempfile.TemporaryDirectory() as temp:
             output = Path(temp) / "speech.mp3"
             output.write_bytes(b"mp3 bytes")
-            with patch.object(bot, "compile_elevenlabs_to_mp3", return_value=(output, 0)), patch.object(
-                bot, "convert_to_voice_note", side_effect=RuntimeError("opus unavailable")
+
+            def create_voice_note(audio_path):
+                voice_note = audio_path.with_suffix(".ogg")
+                voice_note.write_bytes(b"ogg bytes")
+                return voice_note
+
+            with patch.object(bot, "compile_elevenlabs_to_mp3", return_value=(output, 0)) as compile_audio, patch.object(
+                bot, "convert_to_voice_note", side_effect=create_voice_note
             ), patch.object(
                 bot, "elevenlabs_usage_report", return_value="LOCAL USAGE REPORT"
             ), patch.object(bot, "ELEVENLABS_API_KEYS", ["key-one"]):
                 await bot.handle_text(owner_update(message), SimpleNamespace(user_data=user_data))
+        self.assertEqual(compile_audio.call_args.args[1], "voice-abc")
+        self.assertEqual(compile_audio.call_args.args[3], "dark_horror")
         self.assertEqual(message.document_payload, b"mp3 bytes")
+        self.assertEqual(message.voice_payload, b"ogg bytes")
         self.assertEqual(message.document_filename, "elevenlabs-voiceover.mp3")
+        self.assertIn("LOCAL USAGE REPORT", message.document_caption)
+        self.assertIn("LOCAL USAGE REPORT", message.voice_caption)
+        self.assertIn("Brian", message.document_caption)
+        self.assertIn("Dark & Horror", message.document_caption)
         self.assertIn("LOCAL USAGE REPORT", message.status.edits[-1])
         self.assertIn("100%", message.status.edits[-1])
 
