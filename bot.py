@@ -118,7 +118,7 @@ DEFAULT_ELEVENLABS_STYLE = "neutral"
 ELEVENLABS_MODEL_CHOICES = {
     "v4": ("eleven_v4", "👑 Eleven v4 (V4) — Highest Quality & Emotion"),
     "v3": ("eleven_v3", "🎭 Eleven v3 (V3) — Expressive Model"),
-    "turbo_v2_5": ("eleven_turbo_v2_5", "⚡ Turbo v2.5 (V2.5) — Fast Generation"),
+    "turbo_v2_5": ("eleven_turbo_v2_5", "⚡ Turbo v2.5 (V2.5) — Fast Generation (Legacy)"),
     "multilingual_v2": ("eleven_multilingual_v2", "🌟 Multilingual v2 (V2) — Content Creation / Compatibility"),
     "v3_v2_combined": (None, "🔄 V2 + V3 Combined Mode — Try V3 first, then V2"),
 }
@@ -2290,7 +2290,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         )
     elif data == "eleven:models":
         await query.edit_message_text(
-            "Choose an ElevenLabs model for your account. V4 is the default. When a selected model is explicitly unavailable or requires a paid model entitlement, the bot tries Multilingual v2 with the same voice ID. "
+            "Choose an ElevenLabs model for your account. V4 is the default. Turbo v2.5 is a legacy model and may no longer be available. When a selected model is explicitly unavailable or requires a paid model entitlement, the bot tries Multilingual v2 with the same voice ID. "
             "V2 is not listed as supporting Burmese in ElevenLabs' public language table, and model access or billing depends on your account.",
             reply_markup=elevenlabs_model_keyboard(context.user_data),
         )
