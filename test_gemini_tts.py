@@ -146,6 +146,23 @@ class GeminiTTSRequestTests(unittest.TestCase):
             "gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"
         ])
 
+    def test_quota_exhaustion_rotates_to_next_gemini_key_after_both_models_fail(self):
+        audio_b64 = base64.b64encode(short_wav()).decode("ascii")
+        quota_errors = [
+            bot.GeminiTTSAPIError(429, model, '{"error":{"status":"RESOURCE_EXHAUSTED"}}')
+            for model in ("gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts")
+            for _ in range(1)
+        ]
+        with patch.object(bot, "GEMINI_API_KEYS", ["first-key", "second-key"]), patch.object(
+            bot, "TTS_FALLBACK_RETRIES", 1
+        ), patch("bot._generate_audio_base64", side_effect=[*quota_errors, audio_b64]) as generate:
+            result = bot.generate_audio_segment("နေကောင်းလား", "Kore", "normal", "neutral")
+        self.assertEqual(result, short_wav())
+        self.assertEqual([call.args[5] for call in generate.call_args_list], [
+            "first-key", "first-key", "second-key"
+        ])
+        self.assertEqual(generate.call_args_list[2].args[2], "gemini-3.8-flash-tts")
+
     def test_temporary_5xx_switches_to_gemini_lite_fallback(self):
         audio_b64 = base64.b64encode(short_wav()).decode("ascii")
         temporary = bot.GeminiTTSAPIError(503, "gemini-3.8-flash-tts", "service unavailable")

@@ -38,7 +38,20 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+
+
+def _configured_gemini_api_keys() -> list[str]:
+    """Read a comma-separated Gemini key pool, falling back to the legacy key."""
+    configured = os.getenv("GEMINI_API_KEYS")
+    if configured and configured.strip():
+        candidates = [item.strip() for item in configured.split(",")]
+    else:
+        candidates = [os.getenv("GEMINI_API_KEY", "").strip()]
+    return list(dict.fromkeys(item for item in candidates if item))
+
+
+GEMINI_API_KEYS = _configured_gemini_api_keys()
+GEMINI_API_KEY = GEMINI_API_KEYS[0] if GEMINI_API_KEYS else ""
 ALLOWED_TELEGRAM_USER_IDS = [
     int(uid.strip())
     for uid in os.getenv("ALLOWED_TELEGRAM_USER_IDS", "").split(",")
@@ -1506,9 +1519,16 @@ def _extract_interaction_audio_base64(data: dict) -> str | None:
     return None
 
 
-def _generate_audio_base64(text: str, voice: str, model: str, speed: str, style: str) -> str:
+def _generate_audio_base64(
+    text: str,
+    voice: str,
+    model: str,
+    speed: str,
+    style: str,
+    api_key: str | None = None,
+) -> str:
     payload = _build_gemini_tts_payload(text, voice, speed, style, model)
-    headers = {"x-goog-api-key": GEMINI_API_KEY}
+    headers = {"x-goog-api-key": api_key or GEMINI_API_KEY}
     try:
         res = requests.post(
             GEMINI_INTERACTIONS_URL, headers=headers, json=payload, timeout=60
@@ -1536,7 +1556,8 @@ def _generate_audio_base64(text: str, voice: str, model: str, speed: str, style:
 
 
 def generate_audio_segment(text: str, voice: str, speed: str, style: str) -> bytes:
-    if not GEMINI_API_KEY:
+    api_keys = GEMINI_API_KEYS or ([GEMINI_API_KEY] if GEMINI_API_KEY else [])
+    if not api_keys:
         raise RuntimeError("GEMINI_API_KEY is not configured.")
 
     models_to_try = [GEMINI_MODEL]
@@ -1544,45 +1565,64 @@ def generate_audio_segment(text: str, voice: str, speed: str, style: str) -> byt
         models_to_try.append(GEMINI_FALLBACK_MODEL)
 
     last_exception = None
-    for model_index, attempt_model in enumerate(models_to_try):
-        for attempt in range(1, TTS_FALLBACK_RETRIES + 1):
-            try:
-                b64_str = _generate_audio_base64(text, voice, attempt_model, speed, style)
-                return base64.b64decode(b64_str)
-            except GeminiTTSAPIError as exc:
-                last_exception = exc
-                if _gemini_should_fallback(exc) and exc.status_code == 429:
+    for key_index, api_key in enumerate(api_keys):
+        for model_index, attempt_model in enumerate(models_to_try):
+            model_exception = None
+            for attempt in range(1, TTS_FALLBACK_RETRIES + 1):
+                try:
+                    b64_str = _generate_audio_base64(
+                        text, voice, attempt_model, speed, style, api_key
+                    )
+                    return base64.b64decode(b64_str)
+                except GeminiTTSAPIError as exc:
+                    last_exception = model_exception = exc
+                    if not _gemini_should_fallback(exc):
+                        logger.error(
+                            "API Error %d on %s: %s", exc.status_code, attempt_model, exc.body[:200]
+                        )
+                        break
                     logger.warning(
-                        "Gemini quota/rate-limit response on %s (attempt %d/%d).",
+                        "Gemini quota/transient response on %s with key slot %d (attempt %d/%d).",
                         attempt_model,
+                        key_index + 1,
                         attempt,
                         TTS_FALLBACK_RETRIES,
                     )
                     if attempt < TTS_FALLBACK_RETRIES:
                         time.sleep(TTS_RETRY_BACKOFF_SECONDS * attempt)
-                        continue
+                except Exception as exc:
+                    last_exception = model_exception = exc
+                    logger.error(
+                        "Unexpected error generating audio with %s: %s", attempt_model, str(exc)
+                    )
                     break
-                else:
-                    logger.error("API Error %d on %s: %s", exc.status_code, attempt_model, exc.body[:200])
-                    break
-            except Exception as exc:
-                last_exception = exc
-                logger.error("Unexpected error generating audio with %s: %s", attempt_model, str(exc))
+
+            if (
+                model_exception is not None
+                and model_index + 1 < len(models_to_try)
+                and _gemini_should_fallback(model_exception)
+            ):
+                logger.warning(
+                    "Gemini model %s failed; silently retrying with %s.",
+                    attempt_model,
+                    models_to_try[model_index + 1],
+                )
+                continue
+            if model_exception is None or not _gemini_should_fallback(model_exception):
                 break
 
         if (
-            model_index + 1 < len(models_to_try)
-            and last_exception is not None
+            last_exception is not None
             and _gemini_should_fallback(last_exception)
+            and key_index + 1 < len(api_keys)
         ):
             logger.warning(
-                "Gemini model %s failed with a quota or transient error; retrying with %s.",
-                attempt_model,
-                models_to_try[model_index + 1],
+                "Gemini models exhausted for key slot %d; silently rotating to key slot %d.",
+                key_index + 1,
+                key_index + 2,
             )
             continue
-        if last_exception is not None:
-            break
+        break
 
     if last_exception:
         raise last_exception
