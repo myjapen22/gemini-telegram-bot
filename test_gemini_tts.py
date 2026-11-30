@@ -122,6 +122,50 @@ class GeminiTTSRequestTests(unittest.TestCase):
         with patch("bot._generate_audio_base64", return_value=audio_b64):
             self.assertEqual(bot.generate_audio_segment("နေကောင်းလား", "Kore", "normal", "neutral"), wav_bytes)
 
+    def test_primary_gemini_model_succeeds_without_fallback(self):
+        audio_b64 = base64.b64encode(short_wav()).decode("ascii")
+        with patch("bot._generate_audio_base64", return_value=audio_b64) as generate:
+            result = bot.generate_audio_segment("နေကောင်းလား", "Kore", "normal", "neutral")
+        self.assertEqual(result, short_wav())
+        self.assertEqual(generate.call_args.args[2], "gemini-3.8-flash-tts")
+        self.assertEqual(generate.call_count, 1)
+
+    def test_quota_exhaustion_switches_to_gemini_lite_fallback(self):
+        audio_b64 = base64.b64encode(short_wav()).decode("ascii")
+        quota = bot.GeminiTTSAPIError(
+            429,
+            "gemini-3.8-flash-tts",
+            '{"error":{"status":"RESOURCE_EXHAUSTED"}}',
+        )
+        with patch.object(bot, "TTS_FALLBACK_RETRIES", 1), patch(
+            "bot._generate_audio_base64", side_effect=[quota, audio_b64]
+        ) as generate:
+            result = bot.generate_audio_segment("နေကောင်းလား", "Kore", "normal", "neutral")
+        self.assertEqual(result, short_wav())
+        self.assertEqual([call.args[2] for call in generate.call_args_list], [
+            "gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"
+        ])
+
+    def test_temporary_5xx_switches_to_gemini_lite_fallback(self):
+        audio_b64 = base64.b64encode(short_wav()).decode("ascii")
+        temporary = bot.GeminiTTSAPIError(503, "gemini-3.8-flash-tts", "service unavailable")
+        with patch.object(bot, "TTS_FALLBACK_RETRIES", 1), patch(
+            "bot._generate_audio_base64", side_effect=[temporary, audio_b64]
+        ) as generate:
+            result = bot.generate_audio_segment("နေကောင်းလား", "Kore", "normal", "neutral")
+        self.assertEqual(result, short_wav())
+        self.assertEqual(generate.call_args_list[1].args[2], "gemini-3.8-flash-lite-tts")
+
+    def test_timeout_switches_to_gemini_lite_fallback(self):
+        audio_b64 = base64.b64encode(short_wav()).decode("ascii")
+        with patch.object(bot, "TTS_FALLBACK_RETRIES", 1), patch(
+            "bot._generate_audio_base64",
+            side_effect=[bot.GeminiTTSRequestError("timed out"), audio_b64],
+        ) as generate:
+            result = bot.generate_audio_segment("နေကောင်းလား", "Kore", "normal", "neutral")
+        self.assertEqual(result, short_wav())
+        self.assertEqual(generate.call_args_list[1].args[2], "gemini-3.8-flash-lite-tts")
+
 
 class VoiceCatalogAndScriptTests(unittest.TestCase):
     EXPECTED_VOICES = [

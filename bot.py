@@ -727,6 +727,21 @@ class GeminiTTSRequestError(RuntimeError):
         super().__init__(f"Gemini TTS request {reason}")
 
 
+def _gemini_should_fallback(error: Exception) -> bool:
+    """Return whether a Gemini failure is eligible for the configured fallback model."""
+    if isinstance(error, GeminiTTSRequestError):
+        return True
+    if not isinstance(error, GeminiTTSAPIError):
+        return False
+    if error.status_code in {429, 500, 502, 503, 504}:
+        return True
+    body = (error.body or "").casefold()
+    return any(
+        marker in body
+        for marker in ("resource_exhausted", "quota_exceeded", "rate_limit_exceeded")
+    )
+
+
 class VoiceCloneAPIError(RuntimeError):
     def __init__(self, status_code: int, operation: str = "tts"):
         self.status_code = status_code
@@ -1529,15 +1544,20 @@ def generate_audio_segment(text: str, voice: str, speed: str, style: str) -> byt
         models_to_try.append(GEMINI_FALLBACK_MODEL)
 
     last_exception = None
-    for attempt_model in models_to_try:
+    for model_index, attempt_model in enumerate(models_to_try):
         for attempt in range(1, TTS_FALLBACK_RETRIES + 1):
             try:
                 b64_str = _generate_audio_base64(text, voice, attempt_model, speed, style)
                 return base64.b64decode(b64_str)
             except GeminiTTSAPIError as exc:
                 last_exception = exc
-                if exc.status_code == 429:
-                    logger.warning("Quota 429 on %s (attempt %d/%d).", attempt_model, attempt, TTS_FALLBACK_RETRIES)
+                if _gemini_should_fallback(exc) and exc.status_code == 429:
+                    logger.warning(
+                        "Gemini quota/rate-limit response on %s (attempt %d/%d).",
+                        attempt_model,
+                        attempt,
+                        TTS_FALLBACK_RETRIES,
+                    )
                     if attempt < TTS_FALLBACK_RETRIES:
                         time.sleep(TTS_RETRY_BACKOFF_SECONDS * attempt)
                         continue
@@ -1549,6 +1569,20 @@ def generate_audio_segment(text: str, voice: str, speed: str, style: str) -> byt
                 last_exception = exc
                 logger.error("Unexpected error generating audio with %s: %s", attempt_model, str(exc))
                 break
+
+        if (
+            model_index + 1 < len(models_to_try)
+            and last_exception is not None
+            and _gemini_should_fallback(last_exception)
+        ):
+            logger.warning(
+                "Gemini model %s failed with a quota or transient error; retrying with %s.",
+                attempt_model,
+                models_to_try[model_index + 1],
+            )
+            continue
+        if last_exception is not None:
+            break
 
     if last_exception:
         raise last_exception
