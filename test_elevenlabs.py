@@ -330,6 +330,75 @@ class ElevenLabsProviderTests(unittest.TestCase):
         self.assertNotIn("quota မလုံလောက်", bot.elevenlabs_failure_message(generic_402))
         self.assertIn("quota မလုံလောက်", bot.elevenlabs_failure_message(quota_code))
 
+    def test_402_payment_and_credit_errors_are_clear_and_do_not_fallback(self):
+        for provider_error in ("payment_required", "insufficient_credits"):
+            with self.subTest(provider_error=provider_error):
+                error = bot.ElevenLabsAPIError(402, "tts", error_status=provider_error)
+                message = bot.elevenlabs_failure_message(error)
+                self.assertIn(provider_error, message)
+                self.assertIn("credits/payment", message)
+                self.assertFalse(bot._elevenlabs_should_fallback_from_model(error))
+
+    def test_402_model_entitlement_errors_are_clear_and_fallback(self):
+        for provider_error in ("subscription_required", "model_access_denied", "feature_not_available"):
+            with self.subTest(provider_error=provider_error):
+                error = bot.ElevenLabsAPIError(402, "tts", error_code=provider_error)
+                message = bot.elevenlabs_failure_message(error)
+                self.assertIn(provider_error, message)
+                self.assertIn("entitlement", message)
+                self.assertTrue(bot._elevenlabs_should_fallback_from_model(error))
+
+    def test_402_message_can_qualify_for_model_fallback(self):
+        error = bot.ElevenLabsAPIError(
+            402,
+            "tts",
+            message="This model requires a paid subscription plan.",
+        )
+        self.assertTrue(bot._elevenlabs_should_fallback_from_model(error))
+
+    def test_402_empty_or_non_json_body_is_explicitly_reported(self):
+        error = bot.ElevenLabsAPIError(402, "tts")
+        message = bot.elevenlabs_failure_message(error)
+        self.assertIn("status/code unavailable", message)
+        self.assertIn("HTTP 402", message)
+        non_json = SimpleNamespace(
+            ok=False,
+            status_code=402,
+            content=b"payment required",
+            headers={},
+            json=lambda: (_ for _ in ()).throw(ValueError("not JSON")),
+        )
+        with patch.object(bot.requests, "post", return_value=non_json):
+            with self.assertRaises(bot.ElevenLabsAPIError) as raised:
+                bot._elevenlabs_request("https://example.test/tts", "tts")
+        self.assertEqual(bot.elevenlabs_failure_message(raised.exception), message)
+
+    def test_402_logging_redacts_configured_key_and_includes_provider_fields(self):
+        secret = "test-elevenlabs-secret"
+        with patch.object(bot, "ELEVENLABS_API_KEYS", [secret]), patch.object(
+            bot.requests,
+            "post",
+            return_value=response(
+                402,
+                {
+                    "detail": {
+                        "status": "payment_required",
+                        "code": "insufficient_credits",
+                        "param": "model_id",
+                        "message": f"account {secret} requires payment",
+                    }
+                },
+            ),
+        ):
+            with self.assertLogs(bot.logger, level="WARNING") as logs:
+                with self.assertRaises(bot.ElevenLabsAPIError):
+                    bot._elevenlabs_request("https://example.test/tts", "tts")
+        joined = "\n".join(logs.output)
+        self.assertIn("status='payment_required'", joined)
+        self.assertIn("code='insufficient_credits'", joined)
+        self.assertIn("param='model_id'", joined)
+        self.assertNotIn(secret, joined)
+
     def test_quota_user_message_only_when_every_configured_key_reports_quota_exceeded(self):
         quota_response = response(401, {"detail": {"status": "quota_exceeded", "message": "No credits"}})
         with patch.object(bot, "ELEVENLABS_API_KEYS", ["key-one", "key-two", "key-three"]), patch.object(
@@ -706,7 +775,7 @@ class ElevenLabsMenuTests(unittest.IsolatedAsyncioTestCase):
         paid_model_error = bot.ElevenLabsAPIError(
             402,
             "tts",
-            error_status="payment_required",
+            error_status="subscription_required",
             message="A paid subscription is required for this model",
         )
         success = response(200, content=b"combined-mode-audio")

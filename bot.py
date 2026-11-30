@@ -761,6 +761,15 @@ class ElevenLabsAPIError(RuntimeError):
         super().__init__(f"ElevenLabs {operation} failed with HTTP {status_code} ({self.error_code})")
 
 
+def _elevenlabs_sanitize_provider_detail(value: str) -> str:
+    """Trim provider detail and redact configured key values before logging or display."""
+    sanitized = " ".join(str(value or "").split())[:500]
+    for api_key in ELEVENLABS_API_KEYS:
+        if api_key:
+            sanitized = sanitized.replace(api_key, "[REDACTED]")
+    return sanitized
+
+
 def _elevenlabs_response_error(response) -> tuple[str, str, str, str]:
     try:
         payload = response.json()
@@ -791,8 +800,10 @@ def _elevenlabs_is_voice_read_permission_error(error: ElevenLabsAPIError) -> boo
 
 def _elevenlabs_should_fallback_from_model(error: ElevenLabsAPIError) -> bool:
     """Allow v2 fallback only for model/plan availability, not quota or key failures."""
-    code = error.error_code
-    status = error.error_status
+    code = error.error_code.replace("-", "_")
+    status = error.error_status.replace("-", "_")
+    if {code, status} & {"insufficient_credits", "payment_required"}:
+        return False
     if (
         _elevenlabs_is_quota_error(error)
         or code in {"insufficient_credits", "invalid_api_key", "missing_permissions"}
@@ -934,6 +945,15 @@ def _elevenlabs_request(
             error_status=error_status,
             error_param=error_param,
         )
+        if response.status_code == 402:
+            logger.warning(
+                "ElevenLabs %s returned HTTP 402; provider detail status=%r code=%r param=%r message=%r.",
+                operation,
+                _elevenlabs_sanitize_provider_detail(error_status),
+                _elevenlabs_sanitize_provider_detail(error_code),
+                _elevenlabs_sanitize_provider_detail(error_param),
+                _elevenlabs_sanitize_provider_detail(error_message) or "[empty/non-JSON body]",
+            )
         if not _elevenlabs_should_rotate(last_error) or attempt + 1 >= len(keys):
             break
         logger.warning(
@@ -1880,8 +1900,26 @@ def elevenlabs_failure_message(exc: Exception) -> str:
         return "ElevenLabs key မထည့်ရသေးပါ။ Render Environment တွင် ELEVENLABS_API_KEYS (comma-separated) သို့မဟုတ် ELEVENLABS_API_KEY ကို ထည့်ပါ။ Key များကို Telegram chat ထဲ မပို့ပါနှင့်။"
     if isinstance(exc, ElevenLabsAPIError):
         code = exc.error_code.replace("-", "_")
+        status = exc.error_status.replace("-", "_")
         if _elevenlabs_is_quota_error(exc):
             return "ElevenLabs account ၏ credit/quota မလုံလောက်ပါ။ Key pool ထဲက key များကို တစ်ကြိမ်စီ စမ်းပြီးပါပြီ။ Key အများအပြားသည် account တစ်ခုတည်းနှင့် quota မျှဝေနိုင်ကြောင်း သတိပြုပါ။"
+        if exc.status_code == 402:
+            provider_status = _elevenlabs_sanitize_provider_detail(exc.error_status) or "unavailable"
+            provider_code = _elevenlabs_sanitize_provider_detail(exc.error_code) or "unavailable"
+            detail = f"provider status={provider_status}; code={provider_code}"
+            if {status, code} & {"insufficient_credits", "payment_required"}:
+                return (
+                    f"ElevenLabs account credits/payment are unavailable ({detail}). "
+                    "Check the ElevenLabs subscription, credits, and billing status."
+                )
+            if {status, code} & {"subscription_required", "model_access_denied", "feature_not_available"}:
+                return (
+                    f"ElevenLabs model/subscription entitlement is unavailable ({detail}). "
+                    "The selected model may require a different plan; a compatibility model was attempted when eligible."
+                )
+            if not exc.error_status and not exc.error_code:
+                detail = "provider status/code unavailable (empty or non-JSON response body)"
+            return f"ElevenLabs returned HTTP 402 ({detail}). Check the provider account and model access."
         if exc.error_status == "missing_permissions" or code == "missing_permissions":
             if exc.operation == "voice catalog":
                 return "ElevenLabs Voices (read) permission မရှိပါ။ ယခင်ရွေးထားသော explicit voice_id ရှိပါက catalog ကို မလိုဘဲ direct Text-to-Speech ကို စမ်းသုံးနိုင်သည်။ API key permissions ကိုလည်း စစ်ဆေးပါ။"
