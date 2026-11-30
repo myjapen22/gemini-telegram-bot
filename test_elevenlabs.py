@@ -112,22 +112,18 @@ class ElevenLabsRotationTests(unittest.TestCase):
         self.addCleanup(self.index_patch.stop)
         self.addCleanup(self.keys_patch.stop)
 
-    def test_invalid_first_key_rotates_and_keeps_the_successful_key_active(self):
+    def test_invalid_api_key_does_not_rotate(self):
         with patch.object(
             bot.requests,
             "post",
-            side_effect=[
-                response(401, {"detail": {"status": "invalid_api_key", "message": "Invalid key"}}),
-                response(200),
-            ],
+            return_value=response(401, {"detail": {"status": "invalid_api_key", "message": "Invalid key"}}),
         ) as post:
-            result, index = bot._elevenlabs_request("https://example.test/tts", "tts", json={"text": "ဟယ်လို"})
-        self.assertTrue(result.ok)
-        self.assertEqual(index, 1)
-        self.assertEqual(post.call_count, 2)
-        self.assertEqual(post.call_args_list[0].kwargs["headers"]["xi-api-key"], "key-one")
-        self.assertEqual(post.call_args_list[1].kwargs["headers"]["xi-api-key"], "key-two")
-        self.assertEqual(bot.ELEVENLABS_ACTIVE_KEY_INDEX, 1)
+            with self.assertRaises(bot.ElevenLabsAPIError) as raised:
+                bot._elevenlabs_request("https://example.test/tts", "tts", json={"text": "ဟယ်လို"})
+        self.assertEqual(post.call_count, 1)
+        self.assertEqual(post.call_args.kwargs["headers"]["xi-api-key"], "key-one")
+        self.assertEqual(raised.exception.error_status, "invalid_api_key")
+        self.assertEqual(bot.ELEVENLABS_ACTIVE_KEY_INDEX, 0)
 
     def test_quota_error_rotates_but_concurrency_429_does_not(self):
         with patch.object(
@@ -141,6 +137,21 @@ class ElevenLabsRotationTests(unittest.TestCase):
             _, index = bot._elevenlabs_request("https://example.test/tts", "tts")
         self.assertEqual(index, 1)
         self.assertEqual(post.call_count, 2)
+
+        with patch.object(
+            bot.requests,
+            "post",
+            side_effect=[
+                response(401, {"detail": {"status": "quota_exceeded", "message": "No credits"}}),
+                response(200),
+            ],
+        ) as post:
+            result, index = bot._elevenlabs_request("https://example.test/tts", "tts")
+        self.assertTrue(result.ok)
+        self.assertEqual(index, 2)
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(post.call_args_list[0].kwargs["headers"]["xi-api-key"], "key-two")
+        self.assertEqual(post.call_args_list[1].kwargs["headers"]["xi-api-key"], "key-three")
 
         with patch.object(
             bot.requests,
@@ -163,12 +174,20 @@ class ElevenLabsRotationTests(unittest.TestCase):
         self.assertNotIn("key-one", str(raised.exception))
         self.assertEqual(raised.exception.error_code, "invalid_api_key")
 
-    def test_get_catalog_rotates_after_invalid_key(self):
+    def test_catalog_does_not_rotate_on_invalid_key_but_rotates_on_quota(self):
+        with patch.object(
+            bot.requests,
+            "get",
+            return_value=response(401, {"detail": {"status": "invalid_api_key", "message": "Invalid key"}}),
+        ) as get:
+            with self.assertRaises(bot.ElevenLabsAPIError):
+                bot._elevenlabs_request("https://example.test/voices", "voice catalog", http_method="GET")
+        self.assertEqual(get.call_count, 1)
         with patch.object(
             bot.requests,
             "get",
             side_effect=[
-                response(401, {"detail": {"status": "invalid_api_key", "message": "Invalid key"}}),
+                response(403, {"detail": {"code": "quota_exceeded", "message": "No credits"}}),
                 response(200, {"voices": []}, b""),
             ],
         ) as get:
@@ -178,6 +197,33 @@ class ElevenLabsRotationTests(unittest.TestCase):
         self.assertTrue(result.ok)
         self.assertEqual(index, 1)
         self.assertEqual(get.call_args_list[1].kwargs["headers"]["xi-api-key"], "key-two")
+
+    def test_missing_permissions_does_not_rotate_catalog_key(self):
+        with patch.object(
+            bot.requests,
+            "get",
+            return_value=response(401, {"detail": {"status": "missing_permissions", "message": "voices_read"}}),
+        ) as get:
+            with self.assertRaises(bot.ElevenLabsAPIError) as raised:
+                bot._elevenlabs_request("https://example.test/voices", "voice catalog", http_method="GET")
+        self.assertEqual(get.call_count, 1)
+        self.assertEqual(raised.exception.error_status, "missing_permissions")
+        self.assertFalse(bot._elevenlabs_should_rotate(raised.exception))
+
+    def test_only_exact_quota_exceeded_status_or_code_rotates(self):
+        for error in (
+            bot.ElevenLabsAPIError(401, "tts", error_status="quota-exceeded"),
+            bot.ElevenLabsAPIError(402, "tts", error_code="insufficient_credits"),
+            bot.ElevenLabsAPIError(429, "tts", error_code="rate_limit_exceeded"),
+        ):
+            with self.subTest(error=error.error_code):
+                self.assertFalse(bot._elevenlabs_should_rotate(error))
+
+    def test_error_status_and_code_are_preserved_separately(self):
+        parsed = bot._elevenlabs_response_error(
+            response(401, {"detail": {"status": "missing_permissions", "code": "voices_read", "message": "Permission off"}})
+        )
+        self.assertEqual(parsed, ("missing_permissions", "voices_read", "Permission off", ""))
 
 
 class ElevenLabsProviderTests(unittest.TestCase):
@@ -234,6 +280,76 @@ class ElevenLabsProviderTests(unittest.TestCase):
             payload["voice_settings"],
             {"stability": 0.30, "similarity_boost": 0.75, "use_speaker_boost": True},
         )
+
+    def test_model_unavailability_retries_v2_with_same_voice_and_utf8_without_v4_fields(self):
+        with tempfile.TemporaryDirectory() as temp:
+            with patch.object(bot, "ELEVENLABS_USAGE_FILE", Path(temp) / "usage.json"), patch.object(
+                bot.requests,
+                "post",
+                side_effect=[
+                    response(400, {"detail": {"code": "model_not_supported", "message": "Model unavailable"}}),
+                    response(200, {}, b"v2-audio"),
+                ],
+            ) as post:
+                audio, index = bot._generate_elevenlabs_audio("မင်္ဂလာပါ။", "exact-su-id", "dark_horror")
+        self.assertEqual(audio, b"v2-audio")
+        self.assertEqual(index, 0)
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(post.call_args_list[0].args[0], post.call_args_list[1].args[0])
+        first_payload = json.loads(post.call_args_list[0].kwargs["data"].decode("utf-8"))
+        second_bytes = post.call_args_list[1].kwargs["data"]
+        second_payload = json.loads(second_bytes.decode("utf-8"))
+        self.assertEqual(first_payload["text"], "[whispers] မင်္ဂလာပါ။")
+        self.assertEqual(first_payload["model_id"], "eleven_v4")
+        self.assertIn("မင်္ဂလာပါ။".encode("utf-8"), second_bytes)
+        self.assertEqual(second_payload["text"], "မင်္ဂလာပါ။")
+        self.assertEqual(second_payload["model_id"], "eleven_multilingual_v2")
+        self.assertNotIn("language_code", second_payload)
+        self.assertNotIn("[whispers]", second_payload["text"])
+
+    def test_v4_fallback_is_not_triggered_by_quota_permission_or_generic_errors(self):
+        failures = [
+            (401, {"detail": {"status": "quota_exceeded", "message": "No credits"}}),
+            (401, {"detail": {"status": "missing_permissions", "message": "TTS access denied"}}),
+            (401, {"detail": {"status": "invalid_api_key", "message": "Bad key"}}),
+            (500, {"detail": {"code": "server_error", "message": "Temporary failure"}}),
+        ]
+        for status, payload in failures:
+            with self.subTest(payload=payload), patch.object(
+                bot.requests, "post", return_value=response(status, payload)
+            ) as post:
+                with self.assertRaises(bot.ElevenLabsAPIError):
+                    bot._generate_elevenlabs_audio("မင်္ဂလာပါ။", "exact-voice-id")
+                post.assert_called_once()
+
+    def test_quota_message_requires_explicit_quota_status_or_code(self):
+        status_401 = bot.ElevenLabsAPIError(401, "tts", error_status="missing_permissions")
+        generic_402 = bot.ElevenLabsAPIError(402, "tts", error_status="payment_required")
+        quota_code = bot.ElevenLabsAPIError(400, "tts", error_code="quota_exceeded")
+        self.assertNotIn("quota မလုံလောက်", bot.elevenlabs_failure_message(status_401))
+        self.assertNotIn("quota မလုံလောက်", bot.elevenlabs_failure_message(generic_402))
+        self.assertIn("quota မလုံလောက်", bot.elevenlabs_failure_message(quota_code))
+
+    def test_quota_user_message_only_when_every_configured_key_reports_quota_exceeded(self):
+        quota_response = response(401, {"detail": {"status": "quota_exceeded", "message": "No credits"}})
+        with patch.object(bot, "ELEVENLABS_API_KEYS", ["key-one", "key-two", "key-three"]), patch.object(
+            bot, "ELEVENLABS_ACTIVE_KEY_INDEX", 0
+        ), patch.object(bot.requests, "post", side_effect=[quota_response, quota_response, quota_response]) as post:
+            with self.assertRaises(bot.ElevenLabsAPIError) as raised:
+                bot._elevenlabs_request("https://example.test/tts", "tts")
+        self.assertEqual(post.call_count, 3)
+        self.assertIn("quota မလုံလောက်", bot.elevenlabs_failure_message(raised.exception))
+
+        mixed_responses = [
+            response(401, {"detail": {"code": "quota_exceeded", "message": "No credits"}}),
+            response(401, {"detail": {"status": "missing_permissions", "message": "No TTS access"}}),
+        ]
+        with patch.object(bot, "ELEVENLABS_API_KEYS", ["key-one", "key-two"]), patch.object(
+            bot, "ELEVENLABS_ACTIVE_KEY_INDEX", 0
+        ), patch.object(bot.requests, "post", side_effect=mixed_responses):
+            with self.assertRaises(bot.ElevenLabsAPIError) as raised:
+                bot._elevenlabs_request("https://example.test/tts", "tts")
+        self.assertNotIn("quota မလုံလောက်", bot.elevenlabs_failure_message(raised.exception))
 
     def test_elevenlabs_voice_creation_helper_is_removed(self):
         self.assertFalse(hasattr(bot, "create_elevenlabs_voice"))
@@ -597,6 +713,64 @@ class ElevenLabsMenuTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(user_data["elevenlabs_selected_voice_id"], "fresh-su-id")
         self.assertEqual(compile_audio.call_args.args[1], "fresh-su-id")
+
+    async def test_missing_voices_read_permission_uses_existing_explicit_voice_id_for_direct_tts(self):
+        message = FakeMessage("မင်္ဂလာပါ")
+        selected_id = "exact-su-voice-id"
+        user_data = {
+            "active_tts_engine": "elevenlabs",
+            "elevenlabs_selected_voice_id": selected_id,
+            "elevenlabs_selected_voice_key": "su",
+        }
+        catalog_permission_error = bot.ElevenLabsAPIError(
+            401,
+            "voice catalog",
+            error_code="missing_permissions",
+            error_status="missing_permissions",
+            message="voices_read permission disabled",
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / "speech.mp3"
+            output.write_bytes(b"direct-tts-mp3")
+            with patch.object(
+                bot, "lookup_elevenlabs_voice_id", side_effect=catalog_permission_error
+            ) as lookup, patch.object(
+                bot, "compile_elevenlabs_to_mp3", return_value=(output, 0)
+            ) as compile_audio, patch.object(
+                bot, "convert_to_voice_note", side_effect=OSError("skip voice note")
+            ), patch.object(
+                bot, "elevenlabs_usage_report", return_value="LOCAL USAGE REPORT"
+            ), patch.object(bot, "ELEVENLABS_API_KEYS", ["key-one"]):
+                await bot.handle_elevenlabs_text(
+                    owner_update(message), SimpleNamespace(user_data=user_data), message.text
+                )
+        lookup.assert_called_once_with("Su", force_refresh=True, preferred_voice_id=selected_id)
+        self.assertEqual(compile_audio.call_args.args[1], selected_id)
+        self.assertEqual(user_data["elevenlabs_selected_voice_id"], selected_id)
+        self.assertEqual(user_data["elevenlabs_selected_voice_key"], "su")
+        self.assertEqual(message.document_payload, b"direct-tts-mp3")
+
+    async def test_voice_selection_retains_same_speaker_id_when_catalog_permission_is_missing(self):
+        callback = FakeCallback("eleven:voice:su")
+        selected_id = "previous-su-id"
+        user_data = {
+            "active_tts_engine": "elevenlabs",
+            "elevenlabs_selected_voice_id": selected_id,
+            "elevenlabs_selected_voice_key": "su",
+        }
+        permission_error = bot.ElevenLabsAPIError(
+            401,
+            "voice catalog",
+            error_code="missing_permissions",
+            error_status="missing_permissions",
+        )
+        with patch.object(bot, "lookup_elevenlabs_voice_id", side_effect=permission_error):
+            await bot.callback_handler(
+                owner_update(callback_query=callback), SimpleNamespace(user_data=user_data)
+            )
+        self.assertEqual(user_data["elevenlabs_selected_voice_id"], selected_id)
+        self.assertEqual(user_data["elevenlabs_selected_voice_key"], "su")
+        self.assertIn("previously selected voice ID", callback.edits[-1][0])
 
     async def test_all_six_named_voices_are_revalidated_and_locked_during_synthesis(self):
         names = ("Su", "Yan", "Htet", "Brian", "Adam", "Rachel")

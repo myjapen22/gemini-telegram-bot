@@ -70,6 +70,7 @@ def _configured_elevenlabs_api_keys() -> list[str]:
 
 ELEVENLABS_API_KEYS = _configured_elevenlabs_api_keys()
 ELEVENLABS_TTS_MODEL = "eleven_v4"
+ELEVENLABS_TTS_FALLBACK_MODEL = "eleven_multilingual_v2"
 ELEVENLABS_LOCAL_CHAR_QUOTA_PER_KEY = max(0, int(os.getenv("ELEVENLABS_LOCAL_CHAR_QUOTA_PER_KEY", "10000")))
 ELEVENLABS_USAGE_FILE = Path(
     os.getenv("ELEVENLABS_USAGE_FILE", "/tmp/elevenlabs_usage.json").strip()
@@ -711,41 +712,74 @@ class ElevenLabsConfigurationError(RuntimeError):
 
 
 class ElevenLabsAPIError(RuntimeError):
-    def __init__(self, status_code: int, operation: str, error_code: str = "", message: str = ""):
+    def __init__(
+        self,
+        status_code: int,
+        operation: str,
+        error_code: str = "",
+        message: str = "",
+        error_status: str = "",
+        error_param: str = "",
+    ):
         self.status_code = status_code
         self.operation = operation
-        self.error_code = (error_code or "").lower()
+        self.error_status = (error_status or "").strip().lower()
+        self.error_code = (error_code or error_status or "").strip().lower()
         self.message = (message or "")[:500]
+        self.error_param = (error_param or "").strip().lower()
         super().__init__(f"ElevenLabs {operation} failed with HTTP {status_code} ({self.error_code})")
 
 
-def _elevenlabs_response_error(response) -> tuple[str, str]:
+def _elevenlabs_response_error(response) -> tuple[str, str, str, str]:
     try:
         payload = response.json()
     except (ValueError, AttributeError):
-        return "", ""
+        return "", "", "", ""
     detail = payload.get("detail", payload) if isinstance(payload, dict) else {}
     if isinstance(detail, dict):
-        code = detail.get("status") or detail.get("code") or detail.get("type") or ""
+        status = detail.get("status") or ""
+        code = detail.get("code") or detail.get("type") or ""
         message = detail.get("message") or ""
-        return str(code), str(message)
-    return "", str(detail) if detail else ""
+        param = detail.get("param") or ""
+        return str(status), str(code), str(message), str(param)
+    return "", "", str(detail) if detail else "", ""
+
+
+def _elevenlabs_is_quota_error(error: ElevenLabsAPIError) -> bool:
+    return "quota_exceeded" in {error.error_status, error.error_code}
+
+
+def _elevenlabs_is_voice_read_permission_error(error: ElevenLabsAPIError) -> bool:
+    if error.operation != "voice catalog":
+        return False
+    return bool(
+        {error.error_status, error.error_code}
+        & {"missing_permissions", "insufficient_permissions"}
+    )
+
+
+def _elevenlabs_should_fallback_from_v4(error: ElevenLabsAPIError) -> bool:
+    """Fallback only for explicit model/endpoint incompatibility, never key or quota errors."""
+    if _elevenlabs_is_quota_error(error) or _elevenlabs_is_voice_read_permission_error(error):
+        return False
+    if error.error_code in {
+        "model_not_found", "model_not_supported", "unsupported_model", "model_unavailable"
+    }:
+        return True
+    model_ref = error.error_param in {"model", "model_id"}
+    message = error.message.casefold()
+    model_message = "model" in message and any(
+        marker in message
+        for marker in ("not found", "not supported", "unsupported", "unavailable", "not available")
+    )
+    return bool(
+        model_ref and error.error_code in {"invalid_parameters", "feature_not_available"}
+        or error.status_code == 404 and model_message
+    )
 
 
 def _elevenlabs_should_rotate(error: ElevenLabsAPIError) -> bool:
-    code = error.error_code.replace("-", "_")
-    message = error.message.lower()
-    if error.status_code in {401, 402}:
-        return True
-    if code in {"quota_exceeded", "insufficient_credits"} or "quota_exceeded" in message:
-        return True
-    if error.status_code == 429:
-        if any(token in code or token in message for token in (
-            "concurrent", "too_many_concurrent", "system_busy", "system busy"
-        )):
-            return False
-        return True
-    return False
+    return _elevenlabs_is_quota_error(error)
 
 
 def _voice_catalog_match_rank(voice: dict, requested_name: str) -> int | None:
@@ -809,7 +843,7 @@ def _find_elevenlabs_voice_id(
 def _elevenlabs_request(
     url: str, operation: str, *, http_method: str = "POST", **request_kwargs
 ) -> tuple[object, int]:
-    """Try each configured key once only for auth/quota/key-level throttling errors."""
+    """Try each configured key once only after an explicit quota_exceeded response."""
     global ELEVENLABS_ACTIVE_KEY_INDEX
     keys = list(ELEVENLABS_API_KEYS)
     if not keys:
@@ -846,9 +880,14 @@ def _elevenlabs_request(
             with ELEVENLABS_KEY_LOCK:
                 ELEVENLABS_ACTIVE_KEY_INDEX = key_index
             return response, key_index
-        error_code, error_message = _elevenlabs_response_error(response)
+        error_status, error_code, error_message, error_param = _elevenlabs_response_error(response)
         last_error = ElevenLabsAPIError(
-            response.status_code, operation, error_code=error_code, message=error_message
+            response.status_code,
+            operation,
+            error_code=error_code or error_status,
+            message=error_message,
+            error_status=error_status,
+            error_param=error_param,
         )
         if not _elevenlabs_should_rotate(last_error) or attempt + 1 >= len(keys):
             break
@@ -856,7 +895,7 @@ def _elevenlabs_request(
             "ElevenLabs %s returned HTTP %s (%s); trying configured key %s of %s.",
             operation,
             response.status_code,
-            error_code or "provider error",
+            error_code or error_status or "provider error",
             attempt + 2,
             len(keys),
         )
@@ -906,9 +945,14 @@ def lookup_elevenlabs_voice_id(
                 last_error = exc
                 break
             if not response.ok:
-                error_code, error_message = _elevenlabs_response_error(response)
+                error_status, error_code, error_message, error_param = _elevenlabs_response_error(response)
                 last_error = ElevenLabsAPIError(
-                    response.status_code, "voice catalog", error_code=error_code, message=error_message
+                    response.status_code,
+                    "voice catalog",
+                    error_code=error_code or error_status,
+                    message=error_message,
+                    error_status=error_status,
+                    error_param=error_param,
                 )
                 logger.info(
                     "ElevenLabs voice catalog lookup failed for configured key %s of %s (HTTP %s).",
@@ -916,7 +960,9 @@ def lookup_elevenlabs_voice_id(
                     len(keys),
                     response.status_code,
                 )
-                break
+                if _elevenlabs_should_rotate(last_error):
+                    break
+                raise last_error
 
             successful_key_index = key_index
             with ELEVENLABS_KEY_LOCK:
@@ -991,14 +1037,38 @@ def _generate_elevenlabs_audio(
         "language_code": "my",
         "voice_settings": voice_settings,
     }
-    response, key_index = _elevenlabs_request(
-        f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}",
-        "tts",
-        headers={"Content-Type": "application/json; charset=utf-8"},
-        params={"output_format": "mp3_44100_128"},
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        timeout=(15, 120),
-    )
+    request_url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}"
+    request_options = {
+        "headers": {"Content-Type": "application/json; charset=utf-8"},
+        "params": {"output_format": "mp3_44100_128"},
+        "timeout": (15, 120),
+    }
+    try:
+        response, key_index = _elevenlabs_request(
+            request_url,
+            "tts",
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            **request_options,
+        )
+    except ElevenLabsAPIError as exc:
+        if ELEVENLABS_TTS_MODEL != "eleven_v4" or not _elevenlabs_should_fallback_from_v4(exc):
+            raise
+        logger.warning(
+            "ElevenLabs eleven_v4 is unavailable for this TTS request (%s); retrying with the compatibility model.",
+            exc.error_code or exc.error_status or "model incompatibility",
+        )
+        request_text = cleaned_text
+        fallback_payload = {
+            "text": request_text,
+            "model_id": ELEVENLABS_TTS_FALLBACK_MODEL,
+            "voice_settings": voice_settings,
+        }
+        response, key_index = _elevenlabs_request(
+            request_url,
+            "tts",
+            data=json.dumps(fallback_payload, ensure_ascii=False).encode("utf-8"),
+            **request_options,
+        )
     if not response.content:
         raise RuntimeError("ElevenLabs returned an empty audio file.")
     record_elevenlabs_usage(ELEVENLABS_API_KEYS[key_index], len(request_text))
@@ -1736,18 +1806,24 @@ def elevenlabs_failure_message(exc: Exception) -> str:
         return "ElevenLabs key မထည့်ရသေးပါ။ Render Environment တွင် ELEVENLABS_API_KEYS (comma-separated) သို့မဟုတ် ELEVENLABS_API_KEY ကို ထည့်ပါ။ Key များကို Telegram chat ထဲ မပို့ပါနှင့်။"
     if isinstance(exc, ElevenLabsAPIError):
         code = exc.error_code.replace("-", "_")
-        if code == "quota_exceeded" or exc.status_code == 402:
+        if _elevenlabs_is_quota_error(exc):
             return "ElevenLabs account ၏ credit/quota မလုံလောက်ပါ။ Key pool ထဲက key များကို တစ်ကြိမ်စီ စမ်းပြီးပါပြီ။ Key အများအပြားသည် account တစ်ခုတည်းနှင့် quota မျှဝေနိုင်ကြောင်း သတိပြုပါ။"
+        if exc.error_status == "missing_permissions" or code == "missing_permissions":
+            if exc.operation == "voice catalog":
+                return "ElevenLabs Voices (read) permission မရှိပါ။ ယခင်ရွေးထားသော explicit voice_id ရှိပါက catalog ကို မလိုဘဲ direct Text-to-Speech ကို စမ်းသုံးနိုင်သည်။ API key permissions ကိုလည်း စစ်ဆေးပါ။"
+            return "ElevenLabs Text-to-Speech permission မရှိပါ။ API key ထဲတွင် Text to Speech permission ဖွင့်ထားကြောင်း စစ်ဆေးပါ။"
+        if code == "invalid_api_key" or exc.error_status == "invalid_api_key":
+            return "ElevenLabs API key ကို အတည်မပြုနိုင်ပါ။ Render Environment ထဲရှိ key ကို စစ်ဆေးပါ။ ဤအမှားသည် quota ပြည့်ခြင်း မဟုတ်ပါ။"
         if exc.status_code == 401:
-            return "ElevenLabs key များအားလုံးကို အတည်ပြုမရပါ (HTTP 401)။ Render Environment ထဲရှိ key များမှန်ကန်မှုနှင့် API access ကို စစ်ဆေးပါ။"
+            return "ElevenLabs API key သို့မဟုတ် permission ကို အတည်ပြုမရပါ (HTTP 401)။ ဤအမှားတစ်ခုတည်းကြောင့် quota ပြည့်သည်ဟု မဆိုလိုပါ။"
         if exc.status_code == 403:
             return "ElevenLabs TTS API permission မရှိပါ။ Render Environment ထဲရှိ API key permission နှင့် account access ကို စစ်ဆေးပါ။"
         if exc.status_code == 429:
             return "ElevenLabs rate/concurrency limit သို့မဟုတ် service busy ဖြစ်နေပါသည်။ တူညီသော subscription key များလဲခြင်းဖြင့် limit ကို မကျော်နိုင်ပါ။ ခဏစောင့်ပြီး ထပ်စမ်းပါ။"
         if code == "max_character_limit_exceeded":
             return "ဤ TTS request သည် မော်ဒယ်၏ စာလုံးအများဆုံးကန့်သတ်ချက်ကို ကျော်နေပါသည်။ စာသားကို ပိုတိုအောင် ခွဲပို့ပါ။"
-        if exc.status_code == 400 and code == "feature_not_available":
-            return "သင့် ElevenLabs plan တွင် ဤ feature မပါဝင်သေးပါ။ Plan နှင့် API access ကို စစ်ဆေးပါ။"
+        if code in {"feature_not_available", "model_not_found", "model_not_supported", "unsupported_model", "model_unavailable"}:
+            return "ElevenLabs မော်ဒယ်/endpoint ကို ဤ key သို့မဟုတ် account တွင် မရနိုင်ပါ။ Bot သည် explicit model-unavailability အမှားတွင်သာ compatibility model ကို တစ်ကြိမ်စမ်းမည်။"
         return f"ElevenLabs API request မအောင်မြင်ပါ (HTTP {exc.status_code})။ Key permission နှင့် provider status ကို စစ်ဆေးပြီး ပြန်စမ်းပါ။"
     if isinstance(exc, requests.exceptions.Timeout):
         return "ElevenLabs တုံ့ပြန်မှု နောက်ကျနေပါသည်။ ခဏကြာပြီး ပြန်စမ်းပါ။"
@@ -2145,6 +2221,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             dynamic_voice = voice_key in {"su", "yan", "htet", "brian", "adam", "rachel"}
             voice_id = None if dynamic_voice else ELEVENLABS_OFFICIAL_VOICE_IDS.get(voice_key)
             lookup_failed = False
+            permission_reuse = False
             if dynamic_voice:
                 try:
                     account_voice_id, _ = await asyncio.to_thread(
@@ -2155,13 +2232,32 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                     if account_voice_id:
                         voice_id = account_voice_id
                 except Exception as exc:
-                    lookup_failed = True
-                    logger.warning("ElevenLabs voice lookup failed for %s (%s).", voice_key, type(exc).__name__)
+                    old_voice_id = context.user_data.get("elevenlabs_selected_voice_id")
+                    old_voice_key = context.user_data.get("elevenlabs_selected_voice_key")
+                    if (
+                        isinstance(exc, ElevenLabsAPIError)
+                        and _elevenlabs_is_voice_read_permission_error(exc)
+                        and old_voice_key == voice_key
+                        and old_voice_id
+                    ):
+                        voice_id = old_voice_id
+                        permission_reuse = True
+                        logger.info(
+                            "ElevenLabs catalog permission unavailable; reusing the previously selected explicit voice ID for %s.",
+                            voice_key,
+                        )
+                    else:
+                        lookup_failed = True
+                        logger.warning("ElevenLabs voice lookup failed for %s (%s).", voice_key, type(exc).__name__)
             if voice_id:
                 context.user_data["elevenlabs_selected_voice_id"] = voice_id
                 context.user_data["elevenlabs_selected_voice_key"] = voice_key
+                status_note = (
+                    " Voices (read) permission is unavailable, so the bot retained your previously selected voice ID and will try direct Text-to-Speech."
+                    if permission_reuse else ""
+                )
                 await query.edit_message_text(
-                    f"Selected {voice_name} — {voice_description}. Send text to generate speech.",
+                    f"Selected {voice_name} — {voice_description}.{status_note} Send text to generate speech.",
                     reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("« ElevenLabs Menu", callback_data="eleven:menu")]]),
                 )
             else:
@@ -2320,16 +2416,26 @@ async def handle_elevenlabs_text(update: Update, context: ContextTypes.DEFAULT_T
                 preferred_voice_id=voice_id,
             )
         except Exception as exc:
-            logger.warning(
-                "ElevenLabs voice revalidation failed for %s (%s).",
-                voice_key,
-                type(exc).__name__,
-            )
-            await message.reply_text(
-                f"{voice_name} အသံကို ElevenLabs account ထဲတွင် ယခုအချိန် အတည်မပြုနိုင်ပါ။ "
-                "လုံခြုံရေးအတွက် synthesis မလုပ်ခဲ့ပါ။ API key/Voice Library ကို စစ်ဆေးပြီး ပြန်ကြိုးစားပါ။"
-            )
-            return
+            if (
+                isinstance(exc, ElevenLabsAPIError)
+                and _elevenlabs_is_voice_read_permission_error(exc)
+            ):
+                logger.info(
+                    "ElevenLabs catalog permission unavailable during revalidation; using the explicitly selected %s voice ID for direct TTS.",
+                    voice_key,
+                )
+                account_voice_id = voice_id
+            else:
+                logger.warning(
+                    "ElevenLabs voice revalidation failed for %s (%s).",
+                    voice_key,
+                    type(exc).__name__,
+                )
+                await message.reply_text(
+                    f"{voice_name} အသံကို ElevenLabs account ထဲတွင် ယခုအချိန် အတည်မပြုနိုင်ပါ။ "
+                    "API key/Voice Library ကို စစ်ဆေးပြီး ပြန်ကြိုးစားပါ။ အခြား speaker သို့ အလိုအလျောက် မပြောင်းပါ။"
+                )
+                return
         if not account_voice_id:
             context.user_data.pop("elevenlabs_selected_voice_id", None)
             context.user_data.pop("elevenlabs_selected_voice_key", None)
