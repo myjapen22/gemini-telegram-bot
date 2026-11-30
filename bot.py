@@ -115,6 +115,15 @@ ELEVENLABS_STYLE_PRESETS = {
 }
 DEFAULT_ELEVENLABS_STYLE = "neutral"
 
+ELEVENLABS_MODEL_CHOICES = {
+    "v4": ("eleven_v4", "👑 Eleven v4 (V4) — Highest Quality & Emotion"),
+    "v3": ("eleven_v3", "🎭 Eleven v3 (V3) — Expressive Model"),
+    "turbo_v2_5": ("eleven_turbo_v2_5", "⚡ Turbo v2.5 (V2.5) — Fast Generation"),
+    "multilingual_v2": ("eleven_multilingual_v2", "🌟 Multilingual v2 (V2) — Content Creation / Compatibility"),
+    "v3_v2_combined": (None, "🔄 V2 + V3 Combined Mode — Try V3 first, then V2"),
+}
+DEFAULT_ELEVENLABS_MODEL_KEY = "v4"
+
 
 def _utc_usage_period() -> str:
     return time.strftime("%Y-%m", time.gmtime())
@@ -564,13 +573,20 @@ def elevenlabs_menu_text(user_data: dict) -> str:
     style_label = ELEVENLABS_STYLE_PRESETS.get(
         style_key, ELEVENLABS_STYLE_PRESETS[DEFAULT_ELEVENLABS_STYLE]
     )[0]
+    model_key = user_data.get("elevenlabs_model_key", DEFAULT_ELEVENLABS_MODEL_KEY)
+    if model_key not in ELEVENLABS_MODEL_CHOICES:
+        model_key = DEFAULT_ELEVENLABS_MODEL_KEY
+    model_label = ELEVENLABS_MODEL_CHOICES[model_key][1]
     return (
         "ElevenLabs Text-To-Speech (TTS)\n\n"
         f"Voice: {voice_label}\n"
         f"Movie style (optional): {style_label}\n\n"
+        f"Model: {model_label}\n\n"
         "Choose a voice, optionally select a movie style, then send text for synthesis. "
         "This menu is text-only; choose Fish Audio from /start for voice cloning.\n\n"
-        "Eleven v4 supports Burmese. Pronunciation can still vary by voice and text; movie delivery presets use v4 audio tags, not a numeric Style slider."
+        "Eleven v4 supports Burmese. The public Multilingual v2 language list does not include Burmese, so its compatibility fallback may not pronounce Burmese reliably. "
+        "Model access and billing depend on your ElevenLabs account; free-tier access is not guaranteed. "
+        "Movie delivery cues use supported audio tags; v4 has no numeric Style slider."
     )
 
 
@@ -578,8 +594,23 @@ def elevenlabs_menu_keyboard(user_data: dict) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("🎙 Select a voice", callback_data="eleven:voices")],
         [InlineKeyboardButton("🎭 Select movie style (Optional)", callback_data="eleven:styles")],
+        [InlineKeyboardButton("Change Model (မော်ဒယ် ရွေးချယ်ရန်)", callback_data="eleven:models")],
         [InlineKeyboardButton("« Main Menu", callback_data="menu:main")],
     ])
+
+
+def elevenlabs_model_keyboard(user_data: dict) -> InlineKeyboardMarkup:
+    selected = user_data.get("elevenlabs_model_key", DEFAULT_ELEVENLABS_MODEL_KEY)
+    if selected not in ELEVENLABS_MODEL_CHOICES:
+        selected = DEFAULT_ELEVENLABS_MODEL_KEY
+    keyboard = []
+    for model_key, (_model_id, label) in ELEVENLABS_MODEL_CHOICES.items():
+        prefix = "✓ " if model_key == selected else ""
+        keyboard.append([
+            InlineKeyboardButton(f"{prefix}{label}", callback_data=f"eleven:model:{model_key}")
+        ])
+    keyboard.append([InlineKeyboardButton("« Back", callback_data="eleven:menu")])
+    return InlineKeyboardMarkup(keyboard)
 
 
 def elevenlabs_voice_keyboard(user_data: dict) -> InlineKeyboardMarkup:
@@ -758,12 +789,22 @@ def _elevenlabs_is_voice_read_permission_error(error: ElevenLabsAPIError) -> boo
     )
 
 
-def _elevenlabs_should_fallback_from_v4(error: ElevenLabsAPIError) -> bool:
-    """Fallback only for explicit model/endpoint incompatibility, never key or quota errors."""
-    if _elevenlabs_is_quota_error(error) or _elevenlabs_is_voice_read_permission_error(error):
+def _elevenlabs_should_fallback_from_model(error: ElevenLabsAPIError) -> bool:
+    """Allow v2 fallback only for model/plan availability, not quota or key failures."""
+    code = error.error_code
+    status = error.error_status
+    if (
+        _elevenlabs_is_quota_error(error)
+        or code in {"insufficient_credits", "invalid_api_key", "missing_permissions"}
+        or status in {"insufficient_credits", "invalid_api_key", "missing_permissions"}
+    ):
         return False
-    if error.error_code in {
-        "model_not_found", "model_not_supported", "unsupported_model", "model_unavailable"
+    if code in {
+        "model_not_found", "model_not_supported", "unsupported_model", "model_unavailable",
+        "feature_not_available", "subscription_required", "model_access_denied",
+    } or status in {
+        "model_not_found", "model_not_supported", "unsupported_model", "model_unavailable",
+        "feature_not_available", "subscription_required", "model_access_denied",
     }:
         return True
     model_ref = error.error_param in {"model", "model_id"}
@@ -772,8 +813,12 @@ def _elevenlabs_should_fallback_from_v4(error: ElevenLabsAPIError) -> bool:
         marker in message
         for marker in ("not found", "not supported", "unsupported", "unavailable", "not available")
     )
+    if error.status_code == 402 and any(
+        marker in message for marker in ("paid", "subscription", "plan", "upgrade", "model access")
+    ):
+        return True
     return bool(
-        model_ref and error.error_code in {"invalid_parameters", "feature_not_available"}
+        model_ref and code in {"invalid_parameters", "feature_not_available"}
         or error.status_code == 404 and model_message
     )
 
@@ -1010,33 +1055,60 @@ def _elevenlabs_v4_tagged_text(text: str, style_key: str) -> str:
     return f"{delivery_tag} {text}" if delivery_tag else text
 
 
+def _elevenlabs_model_id_for_choice(model_key: str) -> str:
+    if model_key == "v3_v2_combined":
+        return "eleven_v3"
+    if model_key in ELEVENLABS_MODEL_CHOICES:
+        model_id = ELEVENLABS_MODEL_CHOICES[model_key][0]
+        if model_id:
+            return model_id
+    return ELEVENLABS_TTS_MODEL
+
+
+def _elevenlabs_request_text(text: str, style_key: str, model_id: str) -> str:
+    if model_id in {"eleven_v4", "eleven_v3"}:
+        return _elevenlabs_v4_tagged_text(text, style_key)
+    return text
+
+
+def _elevenlabs_payload_for_model(
+    text: str, style_key: str, model_id: str
+) -> tuple[dict, str]:
+    cleaned_text = normalize_burmese_clone_text(text)
+    request_text = _elevenlabs_request_text(cleaned_text, style_key, model_id)
+    stability, _delivery_tag = _elevenlabs_style_settings(style_key)
+    payload = {
+        "text": request_text,
+        "model_id": model_id,
+        "voice_settings": {
+            "stability": stability,
+            "similarity_boost": 0.75,
+            "use_speaker_boost": True,
+        },
+    }
+    if model_id == "eleven_v4":
+        payload["language_code"] = "my"
+    return payload, request_text
+
+
 def elevenlabs_request_character_count(
-    text: str, style_key: str = DEFAULT_ELEVENLABS_STYLE
+    text: str,
+    style_key: str = DEFAULT_ELEVENLABS_STYLE,
+    model_key: str = DEFAULT_ELEVENLABS_MODEL_KEY,
 ) -> int:
     cleaned_text = normalize_burmese_clone_text(text)
     return sum(
-        len(_elevenlabs_v4_tagged_text(chunk, style_key))
+        len(_elevenlabs_request_text(chunk, style_key, _elevenlabs_model_id_for_choice(model_key)))
         for chunk in split_text_for_tts(cleaned_text)
     )
 
 
 def _generate_elevenlabs_audio(
     text: str, voice_id: str, style_key: str = DEFAULT_ELEVENLABS_STYLE,
+    model_key: str = DEFAULT_ELEVENLABS_MODEL_KEY,
 ) -> tuple[bytes, int]:
-    cleaned_text = normalize_burmese_clone_text(text)
-    stability, _delivery_tag = _elevenlabs_style_settings(style_key)
-    request_text = _elevenlabs_v4_tagged_text(cleaned_text, style_key)
-    voice_settings = {
-        "stability": stability,
-        "similarity_boost": 0.75,
-        "use_speaker_boost": True,
-    }
-    payload = {
-        "text": request_text,
-        "model_id": ELEVENLABS_TTS_MODEL,
-        "language_code": "my",
-        "voice_settings": voice_settings,
-    }
+    primary_model = _elevenlabs_model_id_for_choice(model_key)
+    payload, request_text = _elevenlabs_payload_for_model(text, style_key, primary_model)
     request_url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}"
     request_options = {
         "headers": {"Content-Type": "application/json; charset=utf-8"},
@@ -1051,18 +1123,17 @@ def _generate_elevenlabs_audio(
             **request_options,
         )
     except ElevenLabsAPIError as exc:
-        if ELEVENLABS_TTS_MODEL != "eleven_v4" or not _elevenlabs_should_fallback_from_v4(exc):
+        if primary_model == ELEVENLABS_TTS_FALLBACK_MODEL or not _elevenlabs_should_fallback_from_model(exc):
             raise
         logger.warning(
-            "ElevenLabs eleven_v4 is unavailable for this TTS request (%s); retrying with the compatibility model.",
+            "ElevenLabs model %s is unavailable for this TTS request (%s); retrying with %s.",
+            primary_model,
             exc.error_code or exc.error_status or "model incompatibility",
+            ELEVENLABS_TTS_FALLBACK_MODEL,
         )
-        request_text = cleaned_text
-        fallback_payload = {
-            "text": request_text,
-            "model_id": ELEVENLABS_TTS_FALLBACK_MODEL,
-            "voice_settings": voice_settings,
-        }
+        fallback_payload, request_text = _elevenlabs_payload_for_model(
+            text, style_key, ELEVENLABS_TTS_FALLBACK_MODEL
+        )
         response, key_index = _elevenlabs_request(
             request_url,
             "tts",
@@ -1078,6 +1149,7 @@ def _generate_elevenlabs_audio(
 def compile_elevenlabs_to_mp3(
     text: str, voice_id: str, progress_callback=None,
     style_key: str = DEFAULT_ELEVENLABS_STYLE,
+    model_key: str = DEFAULT_ELEVENLABS_MODEL_KEY,
 ) -> tuple[Path, int]:
     cleaned_text = normalize_burmese_clone_text(text)
     chunks = split_text_for_tts(cleaned_text)
@@ -1090,7 +1162,9 @@ def compile_elevenlabs_to_mp3(
         for index, chunk in enumerate(chunks, start=1):
             if index > 1 and TTS_INTER_SEGMENT_DELAY_SECONDS > 0:
                 time.sleep(TTS_INTER_SEGMENT_DELAY_SECONDS)
-            audio_bytes, last_key_index = _generate_elevenlabs_audio(chunk, voice_id, style_key)
+            audio_bytes, last_key_index = _generate_elevenlabs_audio(
+                chunk, voice_id, style_key, model_key
+            )
             segment_path = master_dir / f"segment_{index:04d}.mp3"
             segment_path.write_bytes(audio_bytes)
             segment_paths.append(segment_path)
@@ -2214,6 +2288,26 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             "Choose an optional movie delivery style. Eleven v4 uses audio tags and Stability; it does not support the numeric Style slider.",
             reply_markup=elevenlabs_style_keyboard(context.user_data),
         )
+    elif data == "eleven:models":
+        await query.edit_message_text(
+            "Choose an ElevenLabs model for your account. V4 is the default. When a selected model is explicitly unavailable or requires a paid model entitlement, the bot tries Multilingual v2 with the same voice ID. "
+            "V2 is not listed as supporting Burmese in ElevenLabs' public language table, and model access or billing depends on your account.",
+            reply_markup=elevenlabs_model_keyboard(context.user_data),
+        )
+    elif data.startswith("eleven:model:"):
+        model_key = data.removeprefix("eleven:model:")
+        if model_key in ELEVENLABS_MODEL_CHOICES and data == f"eleven:model:{model_key}":
+            context.user_data["elevenlabs_model_key"] = model_key
+            _model_id, model_label = ELEVENLABS_MODEL_CHOICES[model_key]
+            await query.edit_message_text(
+                f"Selected model: {model_label}. This setting applies only to your account. Voice identity remains unchanged.",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("« ElevenLabs Menu", callback_data="eleven:menu")],
+                    [InlineKeyboardButton("Change Model", callback_data="eleven:models")],
+                ]),
+            )
+        else:
+            await _show_invalid_callback(query)
     elif data.startswith("eleven:voice:"):
         voice_key = data.removeprefix("eleven:voice:")
         if voice_key in ELEVENLABS_VOICE_PRESETS and data == f"eleven:voice:{voice_key}":
@@ -2465,9 +2559,13 @@ async def handle_elevenlabs_text(update: Update, context: ContextTypes.DEFAULT_T
         await message.reply_text("Please send non-empty text to generate speech.")
         return
     style_key = context.user_data.get("elevenlabs_style_key", DEFAULT_ELEVENLABS_STYLE)
-    request_characters = elevenlabs_request_character_count(spoken_text, style_key)
+    model_key = context.user_data.get("elevenlabs_model_key", DEFAULT_ELEVENLABS_MODEL_KEY)
+    if model_key not in ELEVENLABS_MODEL_CHOICES:
+        model_key = DEFAULT_ELEVENLABS_MODEL_KEY
+    model_label = ELEVENLABS_MODEL_CHOICES[model_key][1]
+    request_characters = elevenlabs_request_character_count(spoken_text, style_key, model_key)
     status_message = await message.reply_text(
-        f"ElevenLabs eleven_v4 TTS generating… {progress_bar(5)}"
+        f"ElevenLabs {model_label} TTS generating… {progress_bar(5)}"
     )
     progress_state = {"completed": 0, "total": len(chunks)}
     progress_lock = threading.Lock()
@@ -2486,7 +2584,12 @@ async def handle_elevenlabs_text(update: Update, context: ContextTypes.DEFAULT_T
     try:
         await message.chat.send_action(ChatAction.UPLOAD_DOCUMENT)
         audio_path, active_index = await asyncio.to_thread(
-            compile_elevenlabs_to_mp3, spoken_text, voice_id, record_segment_progress, style_key
+            compile_elevenlabs_to_mp3,
+            spoken_text,
+            voice_id,
+            record_segment_progress,
+            style_key,
+            model_key,
         )
         progress_task.cancel()
         await asyncio.gather(progress_task, return_exceptions=True)
@@ -2501,7 +2604,7 @@ async def handle_elevenlabs_text(update: Update, context: ContextTypes.DEFAULT_T
         style_name = ELEVENLABS_STYLE_PRESETS.get(
             style_key, ELEVENLABS_STYLE_PRESETS[DEFAULT_ELEVENLABS_STYLE]
         )[0]
-        audio_caption = f"{voice_name} — {style_name}\n\n{report}"
+        audio_caption = f"{voice_name} — {style_name}\nRequested model: {model_label}\n\n{report}"
         if voice_note_path:
             try:
                 with voice_note_path.open("rb") as voice_file:

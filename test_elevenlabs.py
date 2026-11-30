@@ -387,6 +387,63 @@ class ElevenLabsMenuTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Check Remaining Credits / Usage Stats", button_text)
         self.assertIn("Help / Guide", button_text)
 
+    async def test_model_menu_includes_all_choices_and_defaults_to_v4(self):
+        user_data = {}
+        buttons = [
+            button
+            for row in bot.elevenlabs_model_keyboard(user_data).inline_keyboard
+            for button in row
+        ]
+        self.assertEqual(user_data.get("elevenlabs_model_key"), None)
+        self.assertEqual(bot.DEFAULT_ELEVENLABS_MODEL_KEY, "v4")
+        self.assertEqual(bot._elevenlabs_model_id_for_choice("v4"), "eleven_v4")
+        self.assertEqual(
+            {button.callback_data for button in buttons if button.callback_data.startswith("eleven:model:")},
+            {f"eleven:model:{key}" for key in bot.ELEVENLABS_MODEL_CHOICES},
+        )
+        selected = [button for button in buttons if button.text.startswith("✓ ")]
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(selected[0].callback_data, "eleven:model:v4")
+        self.assertIn("Change Model (မော်ဒယ် ရွေးချယ်ရန်)", " ".join(
+            button.text for row in bot.elevenlabs_menu_keyboard(user_data).inline_keyboard for button in row
+        ))
+
+    async def test_model_selection_is_stored_per_user_and_updates_selected_marker(self):
+        user_one = {"elevenlabs_selected_voice_id": "voice-one"}
+        user_two = {"elevenlabs_selected_voice_id": "voice-two"}
+        callback = FakeCallback("eleven:model:turbo_v2_5")
+        await bot.callback_handler(owner_update(callback_query=callback), SimpleNamespace(user_data=user_one))
+        self.assertEqual(user_one["elevenlabs_model_key"], "turbo_v2_5")
+        self.assertEqual(user_one["elevenlabs_selected_voice_id"], "voice-one")
+        self.assertNotIn("elevenlabs_model_key", user_two)
+        self.assertIn("only to your account", callback.edits[-1][0])
+        selected = [
+            button
+            for row in bot.elevenlabs_model_keyboard(user_one).inline_keyboard
+            for button in row
+            if button.text.startswith("✓ ")
+        ]
+        self.assertEqual([button.callback_data for button in selected], ["eleven:model:turbo_v2_5"])
+
+    def test_model_payloads_apply_supported_model_specific_fields(self):
+        text = "မင်္ဂလာပါ"
+        v4, _ = bot._elevenlabs_payload_for_model(text, "dark_horror", "eleven_v4")
+        v3, _ = bot._elevenlabs_payload_for_model(text, "dark_horror", "eleven_v3")
+        turbo, _ = bot._elevenlabs_payload_for_model(text, "dark_horror", "eleven_turbo_v2_5")
+        multilingual, _ = bot._elevenlabs_payload_for_model(text, "dark_horror", "eleven_multilingual_v2")
+        self.assertEqual(v4["model_id"], "eleven_v4")
+        self.assertEqual(v4["language_code"], "my")
+        self.assertEqual(v4["text"], "[whispers] " + text)
+        self.assertEqual(v3["model_id"], "eleven_v3")
+        self.assertEqual(v3["text"], "[whispers] " + text)
+        self.assertNotIn("language_code", v3)
+        for payload, model_id in ((turbo, "eleven_turbo_v2_5"), (multilingual, "eleven_multilingual_v2")):
+            self.assertEqual(payload["model_id"], model_id)
+            self.assertEqual(payload["text"], text)
+            self.assertNotIn("language_code", payload)
+            self.assertNotIn("style", payload["voice_settings"])
+            self.assertEqual(payload["voice_settings"]["similarity_boost"], 0.75)
+
     async def test_switching_from_fish_to_gemini_clears_temporary_clone_state(self):
         with tempfile.TemporaryDirectory() as temp:
             clone_dir = Path(temp) / "clone"
@@ -644,6 +701,70 @@ class ElevenLabsMenuTests(unittest.IsolatedAsyncioTestCase):
             len("[whispers] မင်္ဂလာပါ"),
         )
 
+    def test_combined_mode_tries_v3_then_v2_with_same_voice_id(self):
+        voice_id = "locked-burmese-voice-id"
+        paid_model_error = bot.ElevenLabsAPIError(
+            402,
+            "tts",
+            error_status="payment_required",
+            message="A paid subscription is required for this model",
+        )
+        success = response(200, content=b"combined-mode-audio")
+        with patch.object(bot, "ELEVENLABS_API_KEYS", ["key-one"]), patch.object(
+            bot, "_elevenlabs_request", side_effect=[paid_model_error, (success, 0)]
+        ) as request, patch.object(bot, "record_elevenlabs_usage") as record_usage:
+            audio, key_index = bot._generate_elevenlabs_audio(
+                "မင်္ဂလာပါ", voice_id, "dark_horror", "v3_v2_combined"
+            )
+        self.assertEqual(audio, b"combined-mode-audio")
+        self.assertEqual(key_index, 0)
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(request.call_args_list[0].args[:2], (
+            f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}", "tts"
+        ))
+        self.assertEqual(request.call_args_list[1].args[:2], request.call_args_list[0].args[:2])
+        primary_payload = json.loads(request.call_args_list[0].kwargs["data"].decode("utf-8"))
+        fallback_payload = json.loads(request.call_args_list[1].kwargs["data"].decode("utf-8"))
+        self.assertEqual(primary_payload["model_id"], "eleven_v3")
+        self.assertEqual(fallback_payload["model_id"], "eleven_multilingual_v2")
+        self.assertEqual(primary_payload["text"], "[whispers] မင်္ဂလာပါ")
+        self.assertEqual(fallback_payload["text"], "မင်္ဂလာပါ")
+        record_usage.assert_called_once()
+
+    def test_unavailable_selected_model_falls_back_to_multilingual_v2(self):
+        unavailable = bot.ElevenLabsAPIError(
+            404,
+            "tts",
+            error_status="model_unavailable",
+            message="The selected model is unavailable",
+        )
+        with patch.object(bot, "ELEVENLABS_API_KEYS", ["key-one"]), patch.object(
+            bot, "_elevenlabs_request", side_effect=[unavailable, (response(200, content=b"audio"), 0)]
+        ) as request, patch.object(bot, "record_elevenlabs_usage"):
+            bot._generate_elevenlabs_audio("ဟယ်လို", "selected-voice-id", model_key="v4")
+        self.assertEqual(request.call_count, 2)
+        self.assertIn("selected-voice-id", request.call_args_list[0].args[0])
+        self.assertEqual(request.call_args_list[0].args[0], request.call_args_list[1].args[0])
+        self.assertEqual(
+            json.loads(request.call_args_list[1].kwargs["data"].decode("utf-8"))["model_id"],
+            "eleven_multilingual_v2",
+        )
+
+    def test_quota_invalid_key_and_generic_errors_do_not_trigger_model_fallback(self):
+        errors = (
+            bot.ElevenLabsAPIError(401, "tts", error_status="quota_exceeded"),
+            bot.ElevenLabsAPIError(401, "tts", error_status="invalid_api_key"),
+            bot.ElevenLabsAPIError(402, "tts", error_status="insufficient_credits"),
+            bot.ElevenLabsAPIError(500, "tts", error_status="server_error", message="Internal error"),
+        )
+        for error in errors:
+            with self.subTest(error=error.error_status), patch.object(
+                bot, "ELEVENLABS_API_KEYS", ["key-one"]
+            ), patch.object(bot, "_elevenlabs_request", side_effect=error) as request:
+                with self.assertRaises(bot.ElevenLabsAPIError):
+                    bot._generate_elevenlabs_audio("ဟယ်လို", "same-voice-id", model_key="v4")
+                request.assert_called_once()
+
     async def test_elevenlabs_audio_input_directs_users_to_fish_audio(self):
         message = FakeMessage()
         context = SimpleNamespace(user_data={"active_tts_engine": "elevenlabs"})
@@ -658,6 +779,7 @@ class ElevenLabsMenuTests(unittest.IsolatedAsyncioTestCase):
             "elevenlabs_selected_voice_id": "voice-abc",
             "elevenlabs_selected_voice_key": "brian",
             "elevenlabs_style_key": "dark_horror",
+            "elevenlabs_model_key": "v3_v2_combined",
         }
         with tempfile.TemporaryDirectory() as temp:
             output = Path(temp) / "speech.mp3"
@@ -678,6 +800,7 @@ class ElevenLabsMenuTests(unittest.IsolatedAsyncioTestCase):
                 await bot.handle_text(owner_update(message), SimpleNamespace(user_data=user_data))
         self.assertEqual(compile_audio.call_args.args[1], "account-brian-id")
         self.assertEqual(compile_audio.call_args.args[3], "dark_horror")
+        self.assertEqual(compile_audio.call_args.args[4], "v3_v2_combined")
         self.assertEqual(message.document_payload, b"mp3 bytes")
         self.assertEqual(message.voice_payload, b"ogg bytes")
         self.assertEqual(message.document_filename, "elevenlabs-voiceover.mp3")
@@ -685,6 +808,9 @@ class ElevenLabsMenuTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("LOCAL USAGE REPORT", message.voice_caption)
         self.assertIn("Brian", message.document_caption)
         self.assertIn("Dark & Horror", message.document_caption)
+        self.assertIn("Requested model:", message.document_caption)
+        self.assertIn("V2 + V3 Combined Mode", message.document_caption)
+        self.assertIn("V2 + V3 Combined Mode", message.replies[0][0])
         self.assertIn("LOCAL USAGE REPORT", message.status.edits[-1])
         self.assertIn("100%", message.status.edits[-1])
 
@@ -713,6 +839,7 @@ class ElevenLabsMenuTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(user_data["elevenlabs_selected_voice_id"], "fresh-su-id")
         self.assertEqual(compile_audio.call_args.args[1], "fresh-su-id")
+        self.assertEqual(compile_audio.call_args.args[4], bot.DEFAULT_ELEVENLABS_MODEL_KEY)
 
     async def test_missing_voices_read_permission_uses_existing_explicit_voice_id_for_direct_tts(self):
         message = FakeMessage("မင်္ဂလာပါ")
