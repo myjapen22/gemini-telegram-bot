@@ -69,7 +69,7 @@ def _configured_elevenlabs_api_keys() -> list[str]:
 
 
 ELEVENLABS_API_KEYS = _configured_elevenlabs_api_keys()
-ELEVENLABS_TTS_MODEL = "eleven_multilingual_v2"
+ELEVENLABS_TTS_MODEL = "eleven_v4"
 ELEVENLABS_LOCAL_CHAR_QUOTA_PER_KEY = max(0, int(os.getenv("ELEVENLABS_LOCAL_CHAR_QUOTA_PER_KEY", "10000")))
 ELEVENLABS_USAGE_FILE = Path(
     os.getenv("ELEVENLABS_USAGE_FILE", "/tmp/elevenlabs_usage.json").strip()
@@ -81,7 +81,6 @@ ELEVENLABS_ACTIVE_KEY_INDEX = 0
 ELEVENLABS_VOICE_CACHE_TTL_SECONDS = 600
 ELEVENLABS_VOICE_CACHE_LOCK = threading.Lock()
 ELEVENLABS_VOICE_LOOKUP_CACHE: dict[tuple[str, str], tuple[float, str | None, int]] = {}
-ELEVENLABS_MODEL_CAPABILITY_CACHE: dict[str, tuple[float, bool]] = {}
 
 ELEVENLABS_VOICE_PRESETS = {
     "su": ("Su", "Calm & Conversational Female"),
@@ -94,28 +93,24 @@ ELEVENLABS_VOICE_PRESETS = {
     "george": ("George", "Warm & Mature Male"),
 }
 
-ELEVENLABS_DEFAULT_VOICE_ID = "pNInz6obpgDQGcFmaJgB"
 ELEVENLABS_OFFICIAL_VOICE_IDS = {
-    "adam": ELEVENLABS_DEFAULT_VOICE_ID,
-    "rachel": "21m00Tcm4TlvDq8ikWAM",
-    "brian": "nPczCjz122A6t59948h3",
     "nicole": "piTKgcWaBjgDchigvfiM",
     "george": "JBFqnCBsd6RMkjVDRZzb",
 }
 
-# Style presets map to per-request voice settings; Eleven v3-only audio tags are not sent.
+# v4 has no numeric Style slider; movie delivery presets use supported v4 audio tags.
 ELEVENLABS_STYLE_PRESETS = {
-    "neutral": ("No extra style (Default)", 0.50, 0.00),
-    "fast_paced_recap": ("🎬 Fast-Paced Recap", 0.38, 0.18),
-    "suspense_thriller": ("😱 Suspense & Thriller", 0.34, 0.22),
-    "dramatic_emotional": ("🎭 Dramatic & Emotional", 0.30, 0.28),
-    "action_energetic": ("💥 Action & Energetic", 0.32, 0.24),
-    "funny_conversational": ("😆 Funny & Conversational", 0.46, 0.16),
-    "dark_horror": ("👻 Dark & Horror", 0.28, 0.30),
-    "local_burmese_street_talk": ("🇲🇲 Local Burmese Street-Talk", 0.55, 0.10),
-    "epic_cinematic_trailer": ("🔊 Epic & Cinematic Trailer", 0.28, 0.32),
-    "soft_sad_nostalgic": ("🥺 Soft & Sad / Nostalgic", 0.68, 0.08),
-    "satirical_sarcastic": ("😼 Satirical & Sarcastic", 0.40, 0.18),
+    "neutral": ("No extra style (Default)", 0.50, ""),
+    "fast_paced_recap": ("🎬 Fast-Paced Recap", 0.38, "[excited]"),
+    "suspense_thriller": ("😱 Suspense & Thriller", 0.34, "[whispers]"),
+    "dramatic_emotional": ("🎭 Dramatic & Emotional", 0.36, "[emotional, dramatic narration]"),
+    "action_energetic": ("💥 Action & Energetic", 0.32, "[excited]"),
+    "funny_conversational": ("😆 Funny & Conversational", 0.46, "[mischievously]"),
+    "dark_horror": ("👻 Dark & Horror", 0.30, "[whispers]"),
+    "local_burmese_street_talk": ("🇲🇲 Local Burmese Street-Talk", 0.55, "[conversational Burmese delivery]"),
+    "epic_cinematic_trailer": ("🔊 Epic & Cinematic Trailer", 0.28, "[low, resonant voice]"),
+    "soft_sad_nostalgic": ("🥺 Soft & Sad / Nostalgic", 0.60, "[sad, gentle delivery]"),
+    "satirical_sarcastic": ("😼 Satirical & Sarcastic", 0.40, "[sarcastic]"),
 }
 DEFAULT_ELEVENLABS_STYLE = "neutral"
 
@@ -574,7 +569,7 @@ def elevenlabs_menu_text(user_data: dict) -> str:
         f"Movie style (optional): {style_label}\n\n"
         "Choose a voice, optionally select a movie style, then send text for synthesis. "
         "This menu is text-only; choose Fish Audio from /start for voice cloning.\n\n"
-        "Note: Eleven Multilingual v2 does not officially list Burmese support, so Burmese pronunciation may be inaccurate."
+        "Eleven v4 supports Burmese. Pronunciation can still vary by voice and text; movie delivery presets use v4 audio tags, not a numeric Style slider."
     )
 
 
@@ -957,69 +952,43 @@ def lookup_elevenlabs_voice_id(
     return None, result_index
 
 
-def elevenlabs_model_supports_style(model_id: str) -> bool:
-    """Use model capability metadata before sending numeric style controls."""
-    now = time.monotonic()
-    with ELEVENLABS_VOICE_CACHE_LOCK:
-        cached = ELEVENLABS_MODEL_CAPABILITY_CACHE.get(model_id)
-        if cached and cached[0] > now:
-            return cached[1]
-    try:
-        response, _ = _elevenlabs_request(
-            "https://api.elevenlabs.io/v1/models",
-            "model capabilities",
-            http_method="GET",
-            timeout=(10, 30),
-        )
-        models = response.json()
-        supports_style = isinstance(models, list) and any(
-            isinstance(model, dict)
-            and model.get("model_id") == model_id
-            and model.get("can_use_style") is True
-            for model in models
-        )
-    except Exception as exc:
-        logger.info("ElevenLabs model capability lookup unavailable (%s); omitting numeric style control.", type(exc).__name__)
-        supports_style = False
-    with ELEVENLABS_VOICE_CACHE_LOCK:
-        ELEVENLABS_MODEL_CAPABILITY_CACHE[model_id] = (
-            time.monotonic() + ELEVENLABS_VOICE_CACHE_TTL_SECONDS,
-            supports_style,
-        )
-    return supports_style
-
-
-def _elevenlabs_style_settings(style_key: str) -> tuple[float, float]:
-    _, stability, style = ELEVENLABS_STYLE_PRESETS.get(
+def _elevenlabs_style_settings(style_key: str) -> tuple[float, str]:
+    _, stability, delivery_tag = ELEVENLABS_STYLE_PRESETS.get(
         style_key, ELEVENLABS_STYLE_PRESETS[DEFAULT_ELEVENLABS_STYLE]
     )
-    return stability, style
+    return stability, delivery_tag
 
 
-def elevenlabs_request_character_count(text: str) -> int:
+def _elevenlabs_v4_tagged_text(text: str, style_key: str) -> str:
+    _, delivery_tag = _elevenlabs_style_settings(style_key)
+    return f"{delivery_tag} {text}" if delivery_tag else text
+
+
+def elevenlabs_request_character_count(
+    text: str, style_key: str = DEFAULT_ELEVENLABS_STYLE
+) -> int:
     cleaned_text = normalize_burmese_clone_text(text)
-    return sum(len(chunk) for chunk in split_text_for_tts(cleaned_text))
+    return sum(
+        len(_elevenlabs_v4_tagged_text(chunk, style_key))
+        for chunk in split_text_for_tts(cleaned_text)
+    )
 
 
 def _generate_elevenlabs_audio(
     text: str, voice_id: str, style_key: str = DEFAULT_ELEVENLABS_STYLE,
-    *, supports_style: bool | None = None,
 ) -> tuple[bytes, int]:
     cleaned_text = normalize_burmese_clone_text(text)
-    stability, style = _elevenlabs_style_settings(style_key)
-    if supports_style is None:
-        supports_style = elevenlabs_model_supports_style(ELEVENLABS_TTS_MODEL)
+    stability, _delivery_tag = _elevenlabs_style_settings(style_key)
+    request_text = _elevenlabs_v4_tagged_text(cleaned_text, style_key)
     voice_settings = {
         "stability": stability,
         "similarity_boost": 0.75,
         "use_speaker_boost": True,
     }
-    if supports_style:
-        voice_settings["style"] = style
     payload = {
-        "text": cleaned_text,
-        "model_id": "eleven_multilingual_v2",
-        # multilingual_v2 does not accept language_code; UTF-8 Burmese is sent verbatim.
+        "text": request_text,
+        "model_id": ELEVENLABS_TTS_MODEL,
+        "language_code": "my",
         "voice_settings": voice_settings,
     }
     response, key_index = _elevenlabs_request(
@@ -1032,7 +1001,7 @@ def _generate_elevenlabs_audio(
     )
     if not response.content:
         raise RuntimeError("ElevenLabs returned an empty audio file.")
-    record_elevenlabs_usage(ELEVENLABS_API_KEYS[key_index], len(cleaned_text))
+    record_elevenlabs_usage(ELEVENLABS_API_KEYS[key_index], len(request_text))
     return response.content, key_index
 
 
@@ -1047,14 +1016,11 @@ def compile_elevenlabs_to_mp3(
     master_dir = Path(tempfile.mkdtemp(prefix="telegram-elevenlabs-"))
     segment_paths: list[Path] = []
     last_key_index = 0
-    supports_style = elevenlabs_model_supports_style(ELEVENLABS_TTS_MODEL)
     try:
         for index, chunk in enumerate(chunks, start=1):
             if index > 1 and TTS_INTER_SEGMENT_DELAY_SECONDS > 0:
                 time.sleep(TTS_INTER_SEGMENT_DELAY_SECONDS)
-            audio_bytes, last_key_index = _generate_elevenlabs_audio(
-                chunk, voice_id, style_key, supports_style=supports_style
-            )
+            audio_bytes, last_key_index = _generate_elevenlabs_audio(chunk, voice_id, style_key)
             segment_path = master_dir / f"segment_{index:04d}.mp3"
             segment_path.write_bytes(audio_bytes)
             segment_paths.append(segment_path)
@@ -1822,7 +1788,7 @@ def help_guide_text() -> str:
     return (
         "<b>အသုံးပြုပုံ</b>\n"
         "• Gemini TTS: Gemini 30-voice, style, speed နှင့် single/multi-speaker များကို အသုံးပြုပါ။\n"
-        "• ElevenLabs Text-To-Speech (TTS): voice နှင့် optional movie style ကိုရွေးပြီး text ပို့ပါ။ လက်ရှိ multilingual v2 model သည် Burmese ကို တရားဝင် support လုပ်သောဘာသာစကားစာရင်းတွင် မဖော်ပြထားပါ။\n"
+        "• ElevenLabs Text-To-Speech (TTS): voice နှင့် optional movie delivery cue ကိုရွေးပြီး text ပို့ပါ။ Eleven v4 သည် Burmese ကို support လုပ်သော်လည်း အသံထွက်သည် voice နှင့်စာသားအလိုက် ကွာခြားနိုင်ပါသည်။\n"
         "• Fish Audio: အသံနမူနာနှင့် တိကျသော transcript ပေးပါ။ Voice note ကို စာသားအဖြစ် ပြောင်းပြီးမှ clone အသံဖြင့် ပြန်ဖန်တီးမည်။\n"
         "• Usage Stats သည် ElevenLabs အသုံးပြုမှု၏ bot-local estimate သာဖြစ်ပြီး provider ၏ real-time balance မဟုတ်ပါ။\n"
         "• /start သည် မီနူးကို ပြန်ဖွင့်သည်။ /clonevoice နှင့် /cancelclone legacy command များလည်း အလုပ်လုပ်နေဆဲဖြစ်သည်။"
@@ -2169,16 +2135,17 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         )
     elif data == "eleven:styles":
         await query.edit_message_text(
-            "Choose an optional movie delivery style. Stability and the numeric style value (when supported) are applied to this request; no v3-only audio tags are added to your text.",
+            "Choose an optional movie delivery style. Eleven v4 uses audio tags and Stability; it does not support the numeric Style slider.",
             reply_markup=elevenlabs_style_keyboard(context.user_data),
         )
     elif data.startswith("eleven:voice:"):
         voice_key = data.removeprefix("eleven:voice:")
         if voice_key in ELEVENLABS_VOICE_PRESETS and data == f"eleven:voice:{voice_key}":
             voice_name, voice_description = ELEVENLABS_VOICE_PRESETS[voice_key]
-            voice_id = ELEVENLABS_OFFICIAL_VOICE_IDS.get(voice_key)
+            dynamic_voice = voice_key in {"su", "yan", "htet", "brian", "adam", "rachel"}
+            voice_id = None if dynamic_voice else ELEVENLABS_OFFICIAL_VOICE_IDS.get(voice_key)
             lookup_failed = False
-            if voice_key in {"su", "yan", "htet"}:
+            if dynamic_voice:
                 try:
                     account_voice_id, _ = await asyncio.to_thread(
                         lookup_elevenlabs_voice_id,
@@ -2220,9 +2187,10 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         style_key = data.removeprefix("eleven:style:")
         if style_key in ELEVENLABS_STYLE_PRESETS and data == f"eleven:style:{style_key}":
             context.user_data["elevenlabs_style_key"] = style_key
-            label, stability, style = ELEVENLABS_STYLE_PRESETS[style_key]
+            label, stability, delivery_tag = ELEVENLABS_STYLE_PRESETS[style_key]
             await query.edit_message_text(
-                f"Selected {label}. Stability: {stability:.2f}; style intensity: {style:.2f} when supported by the configured model.",
+                f"Selected {label}. v4 stability: {stability:.2f}; delivery cue: {delivery_tag or 'neutral'}. "
+                "Eleven v4 uses audio tags instead of a numeric Style slider.",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("« ElevenLabs Menu", callback_data="eleven:menu")]]),
             )
         else:
@@ -2342,7 +2310,7 @@ async def handle_elevenlabs_text(update: Update, context: ContextTypes.DEFAULT_T
             reply_markup=elevenlabs_menu_keyboard(context.user_data),
         )
         return
-    if voice_key in {"su", "yan", "htet"}:
+    if voice_key in {"su", "yan", "htet", "brian", "adam", "rachel"}:
         voice_name = ELEVENLABS_VOICE_PRESETS[voice_key][0]
         try:
             account_voice_id, _ = await asyncio.to_thread(
@@ -2391,9 +2359,9 @@ async def handle_elevenlabs_text(update: Update, context: ContextTypes.DEFAULT_T
         await message.reply_text("Please send non-empty text to generate speech.")
         return
     style_key = context.user_data.get("elevenlabs_style_key", DEFAULT_ELEVENLABS_STYLE)
-    request_characters = elevenlabs_request_character_count(spoken_text)
+    request_characters = elevenlabs_request_character_count(spoken_text, style_key)
     status_message = await message.reply_text(
-        f"ElevenLabs multilingual v2 TTS generating… {progress_bar(5)}"
+        f"ElevenLabs eleven_v4 TTS generating… {progress_bar(5)}"
     )
     progress_state = {"completed": 0, "total": len(chunks)}
     progress_lock = threading.Lock()
