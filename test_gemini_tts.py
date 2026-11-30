@@ -116,6 +116,16 @@ class GeminiTTSRequestTests(unittest.TestCase):
                 )
         self.assertIn("Gemini TTS request timed out", bot.tts_failure_message(raised.exception))
 
+    def test_final_quota_message_identifies_last_fallback_model(self):
+        error = bot.GeminiTTSAPIError(
+            429,
+            "gemini-3.8-flash-lite-tts",
+            '{"error":{"message":"10 requests per day on Free Tier"}}',
+        )
+        message = bot.tts_failure_message(error)
+        self.assertIn("primary and fallback", message)
+        self.assertIn("gemini-3.8-flash-lite-tts", message)
+
     def test_generate_audio_segment_decodes_wav_response_bytes(self):
         wav_bytes = short_wav()
         audio_b64 = base64.b64encode(wav_bytes).decode("ascii")

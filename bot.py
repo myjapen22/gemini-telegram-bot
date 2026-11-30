@@ -755,6 +755,35 @@ def _gemini_should_fallback(error: Exception) -> bool:
     )
 
 
+def _gemini_should_retry_same_model(error: Exception) -> bool:
+    """Avoid spending another request on a model already rejected for quota."""
+    if not _gemini_should_fallback(error):
+        return False
+    if isinstance(error, GeminiTTSAPIError):
+        body = (error.body or "").casefold()
+        if error.status_code == 429 or any(
+            marker in body
+            for marker in (
+                "resource_exhausted",
+                "quota_exceeded",
+                "rate_limit_exceeded",
+                "too_many_requests",
+                "per day",
+                "daily quota",
+            )
+        ):
+            return False
+    return True
+
+
+def _gemini_sanitize_error_body(body: str) -> str:
+    sanitized = " ".join(str(body or "").split())[:300]
+    for api_key in GEMINI_API_KEYS:
+        if api_key:
+            sanitized = sanitized.replace(api_key, "[REDACTED]")
+    return sanitized
+
+
 class VoiceCloneAPIError(RuntimeError):
     def __init__(self, status_code: int, operation: str = "tts"):
         self.status_code = status_code
@@ -1582,13 +1611,16 @@ def generate_audio_segment(text: str, voice: str, speed: str, style: str) -> byt
                         )
                         break
                     logger.warning(
-                        "Gemini quota/transient response on %s with key slot %d (attempt %d/%d).",
+                        "Gemini quota/transient response on %s with key slot %d "
+                        "(attempt %d/%d; status=%s; provider=%s).",
                         attempt_model,
                         key_index + 1,
                         attempt,
                         TTS_FALLBACK_RETRIES,
+                        getattr(exc, "status_code", "request"),
+                        _gemini_sanitize_error_body(getattr(exc, "body", "")),
                     )
-                    if attempt < TTS_FALLBACK_RETRIES:
+                    if attempt < TTS_FALLBACK_RETRIES and _gemini_should_retry_same_model(exc):
                         time.sleep(TTS_RETRY_BACKOFF_SECONDS * attempt)
                 except Exception as exc:
                     last_exception = model_exception = exc
@@ -1955,7 +1987,8 @@ def tts_failure_message(exc: Exception) -> str:
     if isinstance(exc, GeminiTTSAPIError):
         if exc.status_code == 429:
             return (
-                "Daily or minute Gemini API rate limits hit (HTTP 429).\n\n"
+                f"Gemini primary and fallback TTS models were rate-limited; "
+                f"the last model ({exc.model}) returned HTTP 429.\n\n"
                 "Suggestions:\n"
                 "• Wait a minute and try again.\n"
                 "• Check your Google AI Studio quota limits."
@@ -2943,7 +2976,15 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     except Exception as exc:
         progress_task.cancel()
         await asyncio.gather(progress_task, return_exceptions=True)
-        logger.error("Error handling TTS text: %s", str(exc))
+        if isinstance(exc, GeminiTTSAPIError):
+            logger.error(
+                "Gemini TTS failed after fallback attempts: model=%s status=%s provider=%s",
+                exc.model,
+                exc.status_code,
+                _gemini_sanitize_error_body(exc.body),
+            )
+        else:
+            logger.error("Error handling TTS text: %s", str(exc))
         await status_message.edit_text(
             f"Generation failed... {progress_bar(100)}\n{tts_failure_message(exc)}"
         )
