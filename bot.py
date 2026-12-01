@@ -141,6 +141,18 @@ STYLE_CATALOG = [
 ]
 STYLE_NAMES = {key: label for key, label, _ in STYLE_CATALOG}
 STYLE_PROMPTS = {key: prompt for key, _, prompt in STYLE_CATALOG}
+STYLE_LIVE_INSTRUCTIONS = {
+    "suspense": "Read the following text with intense suspense, dramatic pauses, and a thrilling voice accent suitable for movie recaps.",
+    "dramatic": "Read the following text with expressive dramatic emotion, measured pacing, and emphasis on important story moments.",
+    "recap": "Read the following text briskly and clearly in an energetic movie-recap storytelling style.",
+    "action": "Read the following text with energetic, forceful delivery and dynamic emphasis suitable for action scenes.",
+    "funny": "Read the following text in a light, playful, natural conversational style with comic timing.",
+    "horror": "Read the following text with a restrained, ominous, dark, and unsettling voice, using deliberate pauses.",
+    "street": "Read the following text in a natural, casual, local Burmese conversational tone and storytelling style.",
+    "trailer": "Read the following text with a deep, authoritative, energetic, and grand cinematic narration style.",
+    "nostalgic": "Read the following text with a soft, emotional, gentle, and nostalgic tone.",
+    "satirical": "Read the following text with dry, satirical delivery and subtle sarcastic emphasis.",
+}
 VOICE_MODES = {
     "single": "👤 Single Speaker",
     "multi": "👥 Multi-Speaker",
@@ -225,10 +237,11 @@ def speed_keyboard() -> InlineKeyboardMarkup:
     ]])
 
 
-def style_keyboard(pending_key: str | None = None) -> InlineKeyboardMarkup:
+def style_keyboard(pending_key: str | None = None, user_data: dict | None = None) -> InlineKeyboardMarkup:
+    selected_style = (user_data or {}).get("gemini_style_key", current_style)
     buttons = [
         InlineKeyboardButton(
-            f"{'⏳ ' if pending_key == key else '✓ ' if current_style == key else ''}{label}",
+            f"{'⏳ ' if pending_key == key else '✓ ' if selected_style == key else ''}{label}",
             callback_data=f"style:{key}",
         )
         for key, label, _ in STYLE_CATALOG
@@ -317,7 +330,7 @@ def welcome_text(user_data: dict | None = None) -> str:
         f"Current voice: {current_voice}\n"
         f"Voice mode: {VOICE_MODES[current_voice_mode]}\n"
         f"Current speed: {SPEED_LABELS[current_speed]}\n\n"
-        f"Current style: {STYLE_NAMES[current_style]}\n\n"
+        f"Current style: {STYLE_NAMES.get(user_data.get('gemini_style_key'), current_style)}\n\n"
         "Text chat is the default and returns text. Select Gemini Live for spoken, turn-by-turn voice chat, "
         "or select Gemini TTS to synthesize the supplied text."
     )
@@ -726,8 +739,16 @@ def compile_script_to_mp3(segments: list[tuple[str, str, str]], speed: str, styl
 
 
 def live_system_instruction(user_data: dict) -> str:
+    style = user_data.get("gemini_live_system_instruction")
+    if not style:
+        style_key = user_data.get("gemini_style_key", current_style)
+        style = STYLE_LIVE_INSTRUCTIONS.get(style_key, STYLE_LIVE_INSTRUCTIONS["trailer"])
     custom = str(user_data.get("live_instructions", "")).strip()
-    return f"{custom}\n\n{LIVE_DEFAULT_INSTRUCTIONS}" if custom else LIVE_DEFAULT_INSTRUCTIONS
+    parts = [style]
+    if custom:
+        parts.append(custom)
+    parts.append(LIVE_DEFAULT_INSTRUCTIONS)
+    return "\n\n".join(parts)
 
 
 def append_turn(history: list[dict], user_text: str, assistant_text: str) -> list[dict]:
@@ -1033,9 +1054,13 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 await query.edit_message_text("This style preview has expired. Please choose a style again.", reply_markup=style_keyboard())
                 return
             current_style = confirm_value
+            context.user_data["gemini_style_key"] = confirm_value
+            context.user_data["gemini_live_system_instruction"] = STYLE_LIVE_INSTRUCTIONS[confirm_value]
+            context.user_data["engine"] = "live"
             context.user_data.pop("pending_style_key", None)
             await query.edit_message_text(
-                f"✅ Movie style selected: {STYLE_NAMES[current_style]}\n\n{STYLE_DESCRIPTIONS[current_style]}",
+                f"✅ Movie style selected: {STYLE_NAMES[confirm_value]}\n\n{STYLE_DESCRIPTIONS[confirm_value]}\n\n"
+                "Gemini Live is now active. Send raw story text; no prefix or extra instruction is required.",
                 reply_markup=start_keyboard(),
             )
         elif confirm_kind == "mode":
@@ -1062,8 +1087,10 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             )
         elif value == "style":
             await query.edit_message_text(
-                f"Current movie style: {STYLE_NAMES[current_style]}\n{STYLE_DESCRIPTIONS[current_style]}\n\nChoose a voiceover style:",
-                reply_markup=style_keyboard(),
+                f"Current movie style: {STYLE_NAMES.get(context.user_data.get('gemini_style_key'), current_style)}\n"
+                f"{STYLE_DESCRIPTIONS.get(context.user_data.get('gemini_style_key'), STYLE_DESCRIPTIONS[current_style])}\n\n"
+                "Choose a voiceover style:",
+                reply_markup=style_keyboard(user_data=context.user_data),
             )
     elif kind == "menu" and value == "home":
         context.user_data.pop("pending_voice_index", None)
@@ -1105,9 +1132,10 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         )
     elif kind == "menu" and value == "style":
         await query.edit_message_text(
-            f"Current movie style: {STYLE_NAMES[current_style]}\n{STYLE_DESCRIPTIONS[current_style]}\n\n"
+            f"Current movie style: {STYLE_NAMES.get(context.user_data.get('gemini_style_key'), current_style)}\n"
+            f"{STYLE_DESCRIPTIONS.get(context.user_data.get('gemini_style_key'), STYLE_DESCRIPTIONS[current_style])}\n\n"
             "Choose a voiceover style:",
-            reply_markup=style_keyboard(),
+            reply_markup=style_keyboard(user_data=context.user_data),
         )
     elif kind == "voice":
         index = int(value)
@@ -1150,32 +1178,16 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             reply_markup=start_keyboard(),
         )
     elif kind == "style" and value in STYLE_NAMES:
-        context.user_data["pending_style_key"] = value
+        current_style = value
+        context.user_data["gemini_style_key"] = value
+        context.user_data["gemini_live_system_instruction"] = STYLE_LIVE_INSTRUCTIONS[value]
+        context.user_data["engine"] = "live"
         await query.edit_message_text(
-            f"Selected: {STYLE_NAMES[value]} — Pending Confirmation\n\n"
+            f"✅ Movie style selected: {STYLE_NAMES[value]}\n\n"
             f"{STYLE_DESCRIPTIONS[value]}\n\n"
-            "Generating a style preview voice note. Use ✅ Confirm to apply this movie style.",
-            reply_markup=style_keyboard(value),
+            "Gemini Live is now active. Send raw story text; no prefix or extra instruction is required.",
+            reply_markup=start_keyboard(),
         )
-        style_preview_text = f"မင်္ဂလာပါ။ ဒီအသံပုံစံက {STYLE_NAMES[value]} ဖြစ်ပါတယ်။"
-        audio_path = None
-        voice_note_path = None
-        try:
-            await query.message.chat.send_action(ChatAction.UPLOAD_DOCUMENT)
-            audio_path = await __import__("asyncio").to_thread(
-                synthesize_speech, style_preview_text, current_voice, current_speed, value
-            )
-            voice_note_path = await __import__("asyncio").to_thread(convert_to_voice_note, audio_path)
-            with voice_note_path.open("rb") as voice_file:
-                await query.message.reply_voice(voice=voice_file)
-        except Exception as exc:
-            logger.exception("Style preview generation failed for %s", value)
-            await query.message.reply_text(f"Preview for {STYLE_NAMES[value]} failed: {tts_failure_message(exc)}")
-        finally:
-            if voice_note_path:
-                cleanup_audio(voice_note_path)
-            elif audio_path:
-                cleanup_audio(audio_path)
     elif kind == "mode" and value in VOICE_MODES:
         context.user_data["pending_voice_mode"] = value
         await query.edit_message_text(

@@ -11,6 +11,40 @@ import bot
 
 
 class RouteTests(unittest.IsolatedAsyncioTestCase):
+    async def test_movie_style_selection_persists_exact_live_instruction_and_activates_live(self):
+        expected = {
+            "street": "Read the following text in a natural, casual, local Burmese conversational tone and storytelling style.",
+            "suspense": "Read the following text with intense suspense, dramatic pauses, and a thrilling voice accent suitable for movie recaps.",
+            "nostalgic": "Read the following text with a soft, emotional, gentle, and nostalgic tone.",
+            "horror": "Read the following text with a restrained, ominous, dark, and unsettling voice, using deliberate pauses.",
+            "trailer": "Read the following text with a deep, authoritative, energetic, and grand cinematic narration style.",
+        }
+        for style, instruction in expected.items():
+            query = SimpleNamespace(
+                data=f"style:{style}",
+                answer=AsyncMock(),
+                edit_message_text=AsyncMock(),
+            )
+            update = SimpleNamespace(
+                callback_query=query,
+                effective_user=SimpleNamespace(id=7589831382),
+            )
+            context = SimpleNamespace(user_data={})
+            await bot.callback_handler(update, context)
+            self.assertEqual(context.user_data["gemini_style_key"], style)
+            self.assertEqual(context.user_data["gemini_live_system_instruction"], instruction)
+            self.assertEqual(context.user_data["engine"], "live")
+            self.assertIn("no prefix", query.edit_message_text.await_args.args[0])
+
+    def test_live_system_instruction_contains_persisted_style_and_raw_reading_rule(self):
+        user_data = {
+            "gemini_style_key": "street",
+            "gemini_live_system_instruction": bot.STYLE_LIVE_INSTRUCTIONS["street"],
+        }
+        instruction = bot.live_system_instruction(user_data)
+        self.assertIn(bot.STYLE_LIVE_INSTRUCTIONS["street"], instruction)
+        self.assertIn("speak that text faithfully without adding an introduction", instruction)
+
     def make_update(self, text):
         message = SimpleNamespace(text=text, reply_text=AsyncMock())
         return SimpleNamespace(
