@@ -32,6 +32,8 @@ assert bot.GEMINI_TEXT_MODEL == "gemini-3.8-flash"
 assert set(bot.LIVE_VOICES) == {"Zephyr", "Puck", "Charon", "Kore", "Fenrir"}
 assert bot.engine_keyboard({"engine": "text"}).inline_keyboard[0][0].callback_data == "engine:text"
 assert bot.live_voice_keyboard({"live_voice": "Kore"}).inline_keyboard[0][1].callback_data == "livevoice:Puck"
+with open("Dockerfile", encoding="utf-8") as dockerfile:
+    assert "COPY gemini_live.py ." in dockerfile.read()
 app = bot.build_application()
 assert app is not None
 print("Gemini text/Live/TTS configuration and application construction passed; no network calls were made.")
