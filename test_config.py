@@ -29,9 +29,13 @@ assert bot.SPEED_LABELS == {
 assert bot.ALLOWED_TELEGRAM_USER_IDS
 assert bot.GEMINI_LIVE_MODEL == "gemini-3.8-live"
 assert bot.GEMINI_TEXT_MODEL == "gemini-3.8-flash"
-assert set(bot.LIVE_VOICES) == {"Zephyr", "Puck", "Charon", "Kore", "Fenrir"}
+assert len(bot.LIVE_VOICES) == 30
+assert set(bot.LIVE_VOICES) == bot.VOICE_NAMES
+assert len([name for name, gender in bot.VOICE_CATALOG if gender == "Female"]) == 14
+assert len([name for name, gender in bot.VOICE_CATALOG if gender == "Male"]) == 16
+assert set(bot.VOICE_TONES) == bot.VOICE_NAMES
 assert bot.engine_keyboard({"engine": "text"}).inline_keyboard[0][0].callback_data == "engine:text"
-assert bot.live_voice_keyboard({"live_voice": "Kore"}).inline_keyboard[0][1].callback_data == "livevoice:Puck"
+assert bot.live_voice_keyboard({"live_voice": "Kore"}).inline_keyboard[0][1].callback_data == "livevoice:Kore"
 with open("Dockerfile", encoding="utf-8") as dockerfile:
     assert "COPY gemini_live.py ." in dockerfile.read()
 app = bot.build_application()

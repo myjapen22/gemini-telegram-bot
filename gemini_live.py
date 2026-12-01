@@ -17,7 +17,13 @@ from google.genai import types
 
 logger = logging.getLogger("telegram-gemini-tts-bot.gemini-live")
 LIVE_MODEL = "gemini-3.8-live"
-LIVE_VOICES = ("Zephyr", "Puck", "Charon", "Kore", "Fenrir")
+LIVE_VOICES = (
+    "Zephyr", "Kore", "Leda", "Aoede", "Callirrhoe", "Autonoe", "Despina", "Erinome",
+    "Laomedeia", "Achernar", "Gacrux", "Pulcherrima", "Vindemiatrix", "Sulafat",
+    "Puck", "Charon", "Fenrir", "Orus", "Enceladus", "Iapetus", "Umbriel", "Algieba",
+    "Algenib", "Rasalgethi", "Alnilam", "Schedar", "Achird", "Zubenelgenubi", "Sadachbia",
+    "Sadaltager",
+)
 GENERATE_CONTENT_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
 

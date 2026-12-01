@@ -79,38 +79,33 @@ LIVE_DEFAULT_INSTRUCTIONS = (
 # Official Gemini prebuilt TTS catalog: 30 documented voices.
 # The catalog is intentionally included locally so /setvoice works without a catalog API call.
 VOICE_CATALOG = [
-    ("Achernar", "Female"),
-    ("Achird", "Male"),
-    ("Algenib", "Male"),
-    ("Algieba", "Male"),
-    ("Alnilam", "Male"),
-    ("Aoede", "Female"),
-    ("Autonoe", "Female"),
-    ("Callirrhoe", "Female"),
-    ("Charon", "Male"),
-    ("Despina", "Female"),
-    ("Enceladus", "Male"),
-    ("Erinome", "Female"),
-    ("Fenrir", "Male"),
-    ("Gacrux", "Female"),
-    ("Iapetus", "Male"),
-    ("Kore", "Female"),
-    ("Laomedeia", "Female"),
-    ("Leda", "Female"),
-    ("Orus", "Male"),
-    ("Pulcherrima", "Female"),
-    ("Puck", "Male"),
-    ("Rasalgethi", "Male"),
-    ("Sadachbia", "Male"),
+    ("Zephyr", "Female"), ("Kore", "Female"), ("Leda", "Female"),
+    ("Aoede", "Female"), ("Callirrhoe", "Female"), ("Autonoe", "Female"),
+    ("Despina", "Female"), ("Erinome", "Female"), ("Laomedeia", "Female"),
+    ("Achernar", "Female"), ("Gacrux", "Female"), ("Pulcherrima", "Female"),
+    ("Vindemiatrix", "Female"), ("Sulafat", "Female"),
+    ("Puck", "Male"), ("Charon", "Male"), ("Fenrir", "Male"),
+    ("Orus", "Male"), ("Enceladus", "Male"), ("Iapetus", "Male"),
+    ("Umbriel", "Male"), ("Algieba", "Male"), ("Algenib", "Male"),
+    ("Rasalgethi", "Male"), ("Alnilam", "Male"), ("Schedar", "Male"),
+    ("Achird", "Male"), ("Zubenelgenubi", "Male"), ("Sadachbia", "Male"),
     ("Sadaltager", "Male"),
-    ("Schedar", "Male"),
-    ("Sulafat", "Female"),
-    ("Umbriel", "Male"),
-    ("Vindemiatrix", "Female"),
-    ("Zephyr", "Female"),
-    ("Zubenelgenubi", "Male"),
 ]
 VOICE_NAMES = {name for name, _ in VOICE_CATALOG}
+VOICE_TONES = {
+    "Zephyr": "Bright / Clear", "Kore": "Firm / Strong", "Leda": "Youthful / Energetic",
+    "Aoede": "Breezy / Relaxed", "Callirrhoe": "Easy-going / Friendly", "Autonoe": "Bright / Cheerful",
+    "Despina": "Smooth / Gentle", "Erinome": "Clear / Articulate", "Laomedeia": "Upbeat / Positive",
+    "Achernar": "Soft / Warm", "Gacrux": "Mature / Steady", "Pulcherrima": "Forward / Enterprising",
+    "Vindemiatrix": "Gentle / Delicate", "Sulafat": "Warm / Approachable", "Puck": "Upbeat / Lively",
+    "Charon": "Calm / Informative / Professional", "Fenrir": "Excitable / Energetic", "Orus": "Firm / Lower",
+    "Enceladus": "Soft / Breathy", "Iapetus": "Clear / Deep", "Umbriel": "Easy-going / Relaxed",
+    "Algieba": "Smooth / Flowing", "Algenib": "Gravelly / Textured", "Rasalgethi": "Informative Narrator",
+    "Alnilam": "Confident / Firm", "Schedar": "Even / Steady", "Achird": "Friendly / Kind",
+    "Zubenelgenubi": "Casual / Relaxed", "Sadachbia": "Lively / Vivid", "Sadaltager": "Knowledgeable / Deep",
+}
+VOICE_CATEGORIES = {"female": "Female", "male": "Male"}
+VOICE_PAGE_SIZE = 8
 DEFAULT_VOICE = os.getenv("DEFAULT_VOICE", "Kore")
 if DEFAULT_VOICE not in VOICE_NAMES:
     DEFAULT_VOICE = "Kore"
@@ -205,23 +200,63 @@ async def reject_unauthorized(update: Update) -> None:
         await update.message.reply_text("Sorry, this bot is private and only available to authorized users.")
 
 
-def voice_keyboard(pending_index: int | None = None) -> InlineKeyboardMarkup:
+def selected_voice(user_data: dict | None = None) -> str:
+    value = (user_data or {}).get("gemini_voice") or (user_data or {}).get("live_voice") or current_voice
+    return value if value in VOICE_NAMES else current_voice
+
+
+def voices_in_category(category: str) -> list[tuple[int, str, str]]:
+    gender = VOICE_CATEGORIES[category]
+    return [(index, name, voice_gender) for index, (name, voice_gender) in enumerate(VOICE_CATALOG) if voice_gender == gender]
+
+
+def voice_category_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("👩 Female Voices (အမျိုးသမီး အသံများ)", callback_data="voicecat:female")],
+        [InlineKeyboardButton("👨 Male Voices (အမျိုးသား အသံများ)", callback_data="voicecat:male")],
+        [InlineKeyboardButton("↩ Back to main menu", callback_data="menu:home")],
+    ])
+
+
+def voice_page_keyboard(
+    category: str, page: int = 0, pending_index: int | None = None, user_data: dict | None = None
+) -> InlineKeyboardMarkup:
+    if category not in VOICE_CATEGORIES:
+        return voice_category_keyboard()
+    catalog = voices_in_category(category)
+    page_count = max(1, (len(catalog) + VOICE_PAGE_SIZE - 1) // VOICE_PAGE_SIZE)
+    page = max(0, min(page, page_count - 1))
+    selected = selected_voice(user_data)
     buttons = []
-    for index, (name, gender) in enumerate(VOICE_CATALOG):
-        marker = "⏳ " if pending_index == index else "✓ " if name == current_voice else ""
-        label = f"{marker}{name} ({gender[0]})"
-        buttons.append(InlineKeyboardButton(label, callback_data=f"voice:{index}"))
-    rows = [buttons[index : index + 3] for index in range(0, len(buttons), 3)]
+    for absolute_index, name, gender in catalog[page * VOICE_PAGE_SIZE:(page + 1) * VOICE_PAGE_SIZE]:
+        marker = "⏳ " if pending_index == absolute_index else "✓ " if name == selected else ""
+        buttons.append(InlineKeyboardButton(f"{marker}{name}\n{VOICE_TONES[name]}", callback_data=f"voicepick:{category}:{absolute_index}"))
+    rows = [buttons[index:index + 2] for index in range(0, len(buttons), 2)]
+    navigation = []
+    if page > 0:
+        navigation.append(InlineKeyboardButton("⬅️ Prev", callback_data=f"voicepage:{category}:{page - 1}"))
+    if page + 1 < page_count:
+        navigation.append(InlineKeyboardButton("Next ➡️", callback_data=f"voicepage:{category}:{page + 1}"))
+    if navigation:
+        rows.append(navigation)
     if pending_index is not None:
         rows.append([InlineKeyboardButton("✅ Confirm", callback_data=f"confirm:voice:{pending_index}")])
+    rows.append([InlineKeyboardButton("↩ Voice Categories", callback_data="menu:voice")])
     rows.append([InlineKeyboardButton("↩ Back to main menu", callback_data="menu:home")])
     return InlineKeyboardMarkup(rows)
 
 
+def voice_keyboard(user_data: dict | None = None) -> InlineKeyboardMarkup:
+    """Compatibility entry point: /start → Select Voice opens categories."""
+    return voice_category_keyboard()
+
+
 def voice_description(name: str, gender: str) -> str:
+    tone = VOICE_TONES.get(name, "")
     if name in VOICE_DESCRIPTIONS:
-        return VOICE_DESCRIPTIONS[name]
-    return FEMALE_VOICE_FALLBACK if gender == "Female" else MALE_VOICE_FALLBACK
+        return f"🎚️ Catalog tone: {tone}\n{VOICE_DESCRIPTIONS[name]}"
+    fallback = FEMALE_VOICE_FALLBACK if gender == "Female" else MALE_VOICE_FALLBACK
+    return f"🎚️ Catalog tone: {tone}\n{fallback}"
 
 
 def speed_keyboard() -> InlineKeyboardMarkup:
@@ -661,11 +696,11 @@ def parse_script(text: str) -> list[tuple[str, str]]:
     return segments
 
 
-def voice_for_speaker(label: str, speaker_order: list[str]) -> str:
+def voice_for_speaker(label: str, speaker_order: list[str], preferred_voice: str | None = None) -> str:
     """Choose a stable voice profile from role/name hints and speaker order."""
     normalized = label.lower()
     if normalized in {"narrator", "host"}:
-        return current_voice
+        return preferred_voice or current_voice
     female_hints = ("female", "woman", "girl", "mother", "wife", "မ", "မိန်း", "အမေ")
     male_hints = ("male", "man", "boy", "father", "husband", "ကျွန်တော်", "အမျိုးသား")
     if any(hint in normalized for hint in female_hints):
@@ -679,7 +714,7 @@ def voice_for_speaker(label: str, speaker_order: list[str]) -> str:
     return "Kore"
 
 
-def expand_script_segments(text: str) -> list[tuple[str, str, str]]:
+def expand_script_segments(text: str, preferred_voice: str | None = None) -> list[tuple[str, str, str]]:
     """Return (speaker, text, assigned voice), splitting oversized blocks safely."""
     parsed = parse_script(text)
     speaker_order: list[str] = []
@@ -688,7 +723,7 @@ def expand_script_segments(text: str) -> list[tuple[str, str, str]]:
             speaker_order.append(speaker)
     expanded: list[tuple[str, str, str]] = []
     for speaker, block in parsed:
-        assigned_voice = voice_for_speaker(speaker, speaker_order)
+        assigned_voice = voice_for_speaker(speaker, speaker_order, preferred_voice)
         for chunk in split_text_for_tts(block):
             expanded.append((speaker, chunk, assigned_voice))
     return expanded
@@ -849,7 +884,7 @@ async def live_text_fallback(
     return await asyncio.to_thread(
         synthesize_speech,
         answer,
-        context.user_data.get("live_voice", "Kore"),
+        selected_voice(context.user_data),
         current_speed,
         current_style,
     )
@@ -979,11 +1014,12 @@ async def setvoice_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if not is_owner(update):
         await reject_unauthorized(update)
     elif update.message:
-        current_gender = next(gender for name, gender in VOICE_CATALOG if name == current_voice)
+        active_voice = selected_voice(context.user_data)
+        current_gender = next(gender for name, gender in VOICE_CATALOG if name == active_voice)
         await update.message.reply_text(
-            f"Current voice: {current_voice} ({current_gender})\n{voice_description(current_voice, current_gender)}\n\n"
+            f"Current voice: {active_voice} ({current_gender})\n{voice_description(active_voice, current_gender)}\n\n"
             f"Choose one of the {len(VOICE_CATALOG)} Gemini voices:",
-            reply_markup=voice_keyboard(),
+            reply_markup=voice_keyboard(context.user_data),
         )
 
 
@@ -1016,6 +1052,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         )
     elif kind == "livevoice" and value in LIVE_VOICES:
         context.user_data["live_voice"] = value
+        context.user_data["gemini_voice"] = value
+        current_voice = value
         await query.edit_message_text(
             f"✅ Gemini Live voice selected: {value}",
             reply_markup=live_voice_keyboard(context.user_data),
@@ -1036,14 +1074,32 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             "Custom Gemini Live system instructions cleared; the built-in Burmese assistant defaults are active.",
             reply_markup=live_voice_keyboard(context.user_data),
         )
+    elif kind == "voicecat" and value in VOICE_CATEGORIES:
+        label = VOICE_CATEGORIES[value]
+        await query.edit_message_text(
+            f"{('👩' if value == 'female' else '👨')} {label} Voices — choose a voice (page 1):",
+            reply_markup=voice_page_keyboard(value, 0, user_data=context.user_data),
+        )
+    elif kind == "voicepage":
+        category, page_text = value.split(":", 1)
+        if category not in VOICE_CATEGORIES or not page_text.isdigit():
+            await query.edit_message_text("Unknown voice page.", reply_markup=voice_category_keyboard())
+            return
+        page = int(page_text)
+        await query.edit_message_text(
+            f"{('👩' if category == 'female' else '👨')} {VOICE_CATEGORIES[category]} Voices — page {page + 1}:",
+            reply_markup=voice_page_keyboard(category, page, user_data=context.user_data),
+        )
     elif kind == "confirm":
         confirm_kind, confirm_value = value.split(":", 1)
         if confirm_kind == "voice":
             index = int(confirm_value)
             if context.user_data.get("pending_voice_index") != index or not 0 <= index < len(VOICE_CATALOG):
-                await query.edit_message_text("This voice preview has expired. Please choose a voice again.", reply_markup=voice_keyboard())
+                await query.edit_message_text("This voice preview has expired. Please choose a voice again.", reply_markup=voice_category_keyboard())
                 return
             current_voice = VOICE_CATALOG[index][0]
+            context.user_data["gemini_voice"] = current_voice
+            context.user_data["live_voice"] = current_voice
             context.user_data.pop("pending_voice_index", None)
             await query.edit_message_text(
                 f"✅ Voice selected: {current_voice}\n{voice_description(current_voice, VOICE_CATALOG[index][1])}",
@@ -1083,7 +1139,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             current_gender = next(gender for name, gender in VOICE_CATALOG if name == current_voice)
             await query.edit_message_text(
                 f"Current voice: {current_voice} ({current_gender})\n{voice_description(current_voice, current_gender)}\n\nChoose a Gemini voice:",
-                reply_markup=voice_keyboard(),
+                reply_markup=voice_category_keyboard(),
             )
         elif value == "style":
             await query.edit_message_text(
@@ -1113,11 +1169,9 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             reply_markup=live_voice_keyboard(context.user_data),
         )
     elif kind == "menu" and value == "voice":
-        current_gender = next(gender for name, gender in VOICE_CATALOG if name == current_voice)
         await query.edit_message_text(
-            f"Current voice: {current_voice} ({current_gender})\n{voice_description(current_voice, current_gender)}\n\n"
-            "Choose a Gemini voice:",
-            reply_markup=voice_keyboard(),
+            f"Current voice: {selected_voice(context.user_data)}\n\nChoose a voice category:",
+            reply_markup=voice_category_keyboard(),
         )
     elif kind == "menu" and value == "speed":
         await query.edit_message_text(
@@ -1137,8 +1191,19 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             "Choose a voiceover style:",
             reply_markup=style_keyboard(user_data=context.user_data),
         )
-    elif kind == "voice":
-        index = int(value)
+    elif kind in {"voice", "voicepick"}:
+        if kind == "voicepick":
+            category, index_text = value.split(":", 1)
+            if category not in VOICE_CATEGORIES or not index_text.isdigit():
+                await query.edit_message_text("Unknown voice selection.", reply_markup=voice_category_keyboard())
+                return
+            index = int(index_text)
+        else:
+            index = int(value)
+            if index < 0 or index >= len(VOICE_CATALOG):
+                await query.edit_message_text("Unknown voice selection.")
+                return
+            category = "female" if VOICE_CATALOG[index][1] == "Female" else "male"
         if index < 0 or index >= len(VOICE_CATALOG):
             await query.edit_message_text("Unknown voice selection.")
             return
@@ -1149,7 +1214,12 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             f"Selected: {preview_voice} ({gender}) — Pending Confirmation\n"
             f"{description}\n\n"
             "Preview audio is being generated. Use ✅ Confirm to apply this voice.",
-            reply_markup=voice_keyboard(index),
+            reply_markup=voice_page_keyboard(
+                category,
+                next(position // VOICE_PAGE_SIZE for position, item in enumerate(voices_in_category(category)) if item[0] == index),
+                pending_index=index,
+                user_data=context.user_data,
+            ),
         )
         speaker = "ကျွန်တော်" if gender == "Male" else "ကျွန်မ"
         preview_text = f"မင်္ဂလာပါ၊ {speaker}ကတော့ {preview_voice} ဖြစ်ပါတယ်။"
@@ -1228,11 +1298,12 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await handle_live_text(update, context, text)
         return
 
+    active_voice = selected_voice(context.user_data)
     if current_voice_mode == "single":
-        segments = [("Narrator", chunk, current_voice) for chunk in split_text_for_tts(text)]
+        segments = [("Narrator", chunk, active_voice) for chunk in split_text_for_tts(text)]
         mode_label = VOICE_MODES["single"]
     else:
-        segments = expand_script_segments(text)
+        segments = expand_script_segments(text, active_voice)
         mode_label = VOICE_MODES["multi"]
     speaker_count = len({speaker for speaker, _, _ in segments})
     status_message = await update.message.reply_text(
@@ -1294,7 +1365,7 @@ def build_application() -> Application:
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CommandHandler("setvoice", setvoice_command))
     application.add_handler(CommandHandler("setspeed", setspeed_command))
-    application.add_handler(CallbackQueryHandler(callback_handler, pattern=r"^(menu|voice|speed|style|mode|confirm|back|engine|livevoice|liveprompt):"))
+    application.add_handler(CallbackQueryHandler(callback_handler, pattern=r"^(menu|voice|voicecat|voicepage|voicepick|speed|style|mode|confirm|back|engine|livevoice|liveprompt):"))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     application.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_audio_message))
     application.add_handler(MessageHandler(~filters.TEXT & ~filters.COMMAND, handle_other_message))

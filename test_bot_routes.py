@@ -11,6 +11,25 @@ import bot
 
 
 class RouteTests(unittest.IsolatedAsyncioTestCase):
+    def test_voice_menu_has_two_categories_and_eight_or_fewer_voice_buttons_per_page(self):
+        categories = bot.voice_category_keyboard().inline_keyboard
+        self.assertEqual(categories[0][0].callback_data, "voicecat:female")
+        self.assertEqual(categories[1][0].callback_data, "voicecat:male")
+        self.assertEqual(
+            {name for name, _ in bot.VOICE_CATALOG},
+            set(bot.LIVE_VOICES),
+        )
+        for category in ("female", "male"):
+            for page in (0, 1):
+                keyboard = bot.voice_page_keyboard(category, page).inline_keyboard
+                voice_buttons = [
+                    button for row in keyboard
+                    for button in row
+                    if button.callback_data.startswith("voicepick:")
+                ]
+                self.assertLessEqual(len(voice_buttons), bot.VOICE_PAGE_SIZE)
+                self.assertTrue(all(button.callback_data.startswith(f"voicepick:{category}:") for button in voice_buttons))
+
     async def test_movie_style_selection_persists_exact_live_instruction_and_activates_live(self):
         expected = {
             "street": "Read the following text in a natural, casual, local Burmese conversational tone and storytelling style.",
@@ -44,6 +63,15 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
         instruction = bot.live_system_instruction(user_data)
         self.assertIn(bot.STYLE_LIVE_INSTRUCTIONS["street"], instruction)
         self.assertIn("speak that text faithfully without adding an introduction", instruction)
+
+    async def test_confirmed_voice_is_saved_for_live_and_tts(self):
+        query = SimpleNamespace(data="confirm:voice:0", answer=AsyncMock(), edit_message_text=AsyncMock())
+        update = SimpleNamespace(callback_query=query, effective_user=SimpleNamespace(id=7589831382))
+        context = SimpleNamespace(user_data={"pending_voice_index": 0})
+        await bot.callback_handler(update, context)
+        self.assertEqual(context.user_data["gemini_voice"], "Zephyr")
+        self.assertEqual(context.user_data["live_voice"], "Zephyr")
+        self.assertEqual(bot.selected_voice(context.user_data), "Zephyr")
 
     def make_update(self, text):
         message = SimpleNamespace(text=text, reply_text=AsyncMock())
