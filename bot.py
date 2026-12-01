@@ -13,6 +13,16 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import requests
+from gemini_live import (
+    LIVE_MODEL,
+    LIVE_VOICES,
+    GeminiLiveError,
+    GeminiTextError,
+    generate_live_response,
+    generate_text_reply,
+    parse_api_keys,
+    pcm_to_wav_bytes,
+)
 from dotenv import load_dotenv
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction
@@ -34,7 +44,10 @@ logging.basicConfig(
 logger = logging.getLogger("telegram-gemini-tts-bot")
 
 TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
+GEMINI_API_KEYS = parse_api_keys(os.getenv("GEMINI_API_KEYS"), os.getenv("GEMINI_API_KEY"))
+if not GEMINI_API_KEYS:
+    raise ValueError("Configure GEMINI_API_KEY or GEMINI_API_KEYS")
+GEMINI_API_KEY = GEMINI_API_KEYS[0]
 _allowed_ids = os.getenv("ALLOWED_TELEGRAM_USER_IDS", os.getenv("TELEGRAM_USER_ID", ""))
 ALLOWED_TELEGRAM_USER_IDS = {
     int(value.strip()) for value in _allowed_ids.split(",") if value.strip().isdigit()
@@ -43,12 +56,24 @@ if not ALLOWED_TELEGRAM_USER_IDS:
     raise ValueError("Configure at least one Telegram user ID")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash-tts")
 GEMINI_FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.8-flash-lite-tts")
+GEMINI_TEXT_MODEL = os.getenv("GEMINI_TEXT_MODEL", "gemini-3.8-flash")
+GEMINI_TEXT_FALLBACK_MODEL = os.getenv("GEMINI_TEXT_FALLBACK_MODEL", "")
+GEMINI_LIVE_MODEL = LIVE_MODEL
+LIVE_RESPONSE_TIMEOUT_SECONDS = max(15, int(os.getenv("LIVE_RESPONSE_TIMEOUT_SECONDS", "90")))
+GEMINI_MAX_KEY_ATTEMPTS = max(1, int(os.getenv("GEMINI_MAX_KEY_ATTEMPTS", "5")))
 MAX_TEXT_LENGTH = int(os.getenv("MAX_TEXT_LENGTH", "4000"))
 TTS_INTER_SEGMENT_DELAY_SECONDS = float(os.getenv("TTS_INTER_SEGMENT_DELAY_SECONDS", "1.0"))
 TTS_FALLBACK_RETRIES = max(1, int(os.getenv("TTS_FALLBACK_RETRIES", "2")))
 TTS_RETRY_BACKOFF_SECONDS = float(os.getenv("TTS_RETRY_BACKOFF_SECONDS", "2.0"))
 PORT = int(os.getenv("PORT", "10000"))
 GEMINI_INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
+_gemini_key_cursor = 0
+_gemini_key_lock = threading.Lock()
+LIVE_DEFAULT_INSTRUCTIONS = (
+    "You are a helpful Burmese voice assistant. Answer questions naturally and concisely in Burmese unless the user uses another language. "
+    "If the user gives text to read or narrate, speak that text faithfully without adding an introduction. "
+    "Always answer using speech."
+)
 
 # Official Gemini prebuilt TTS catalog: 30 documented voices.
 # The catalog is intentionally included locally so /setvoice works without a catalog API call.
@@ -236,6 +261,8 @@ def confirmation_keyboard(kind: str, value: str) -> InlineKeyboardMarkup:
 
 def start_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
+        [InlineKeyboardButton("💬 Reply engine (Text / Live / TTS)", callback_data="menu:engine")],
+        [InlineKeyboardButton("🎙 Gemini Live voice & instructions", callback_data="menu:livevoice")],
         [InlineKeyboardButton("🎙 Select Voice", callback_data="menu:voice")],
         [InlineKeyboardButton("🗣 Select Voice Mode", callback_data="menu:mode")],
         [InlineKeyboardButton("⚡ Select Speed", callback_data="menu:speed")],
@@ -243,14 +270,55 @@ def start_keyboard() -> InlineKeyboardMarkup:
     ])
 
 
-def welcome_text() -> str:
+ENGINE_LABELS = {
+    "text": "Text chat (text-token output)",
+    "live": "Gemini Live voice chat (audio output)",
+    "tts": "Gemini TTS (existing audio synthesis)",
+}
+
+
+def engine_keyboard(user_data: dict | None = None) -> InlineKeyboardMarkup:
+    user_data = user_data or {}
+    selected = user_data.get("engine", "text")
+    labels = {
+        "text": "💬 Text chat (default; text output)",
+        "live": "🎙 Gemini Live voice chat (audio output)",
+        "tts": "🔊 Gemini TTS (existing synthesis)",
+    }
+    rows = [[InlineKeyboardButton(("✓ " if selected == key else "") + label, callback_data=f"engine:{key}")]
+            for key, label in labels.items()]
+    rows.append([InlineKeyboardButton("↩ Back to main menu", callback_data="menu:home")])
+    return InlineKeyboardMarkup(rows)
+
+
+def live_voice_keyboard(user_data: dict | None = None) -> InlineKeyboardMarkup:
+    user_data = user_data or {}
+    selected = user_data.get("live_voice", "Kore")
+    buttons = [
+        InlineKeyboardButton(("✓ " if selected == voice else "") + voice, callback_data=f"livevoice:{voice}")
+        for voice in LIVE_VOICES
+    ]
+    rows = [buttons[index:index + 2] for index in range(0, len(buttons), 2)]
+    rows.append([InlineKeyboardButton("📝 Set system instructions", callback_data="liveprompt:set")])
+    rows.append([InlineKeyboardButton("♻ Clear custom instructions", callback_data="liveprompt:clear")])
+    rows.append([InlineKeyboardButton("↩ Back to main menu", callback_data="menu:home")])
+    return InlineKeyboardMarkup(rows)
+
+
+def welcome_text(user_data: dict | None = None) -> str:
+    user_data = user_data or {}
+    engine = user_data.get("engine", "text")
+    live_voice = user_data.get("live_voice", "Kore")
     return (
         "Welcome to the private Gemini TTS bot.\n\n"
+        f"Reply engine: {ENGINE_LABELS.get(engine, ENGINE_LABELS['text'])}\n"
+        f"Live voice: {live_voice}\n"
         f"Current voice: {current_voice}\n"
         f"Voice mode: {VOICE_MODES[current_voice_mode]}\n"
         f"Current speed: {SPEED_LABELS[current_speed]}\n\n"
         f"Current style: {STYLE_NAMES[current_style]}\n\n"
-        "Choose a setting below, then send me any text."
+        "Text chat is the default and returns text. Select Gemini Live for spoken, turn-by-turn voice chat, "
+        "or select Gemini TTS to synthesize the supplied text."
     )
 
 
@@ -275,7 +343,19 @@ class GeminiTTSAPIError(RuntimeError):
         super().__init__(f"Gemini TTS API error {status_code} for {model}: {body[:1000]}")
 
 
-def _generate_audio_base64(text: str, voice: str, model: str, speed: str, style: str) -> str:
+def next_gemini_api_key_order() -> list[str]:
+    """Rotate the first key used per request; callers may try the remaining keys on quota/auth errors."""
+    global _gemini_key_cursor
+    with _gemini_key_lock:
+        start = _gemini_key_cursor % len(GEMINI_API_KEYS)
+        _gemini_key_cursor = (start + GEMINI_MAX_KEY_ATTEMPTS) % len(GEMINI_API_KEYS)
+    ordered = GEMINI_API_KEYS[start:] + GEMINI_API_KEYS[:start]
+    return ordered[:GEMINI_MAX_KEY_ATTEMPTS]
+
+
+def _generate_audio_base64(
+    text: str, voice: str, model: str, speed: str, style: str, api_key: str | None = None
+) -> str:
     delivery = f"{STYLE_PROMPTS[style]}; {SPEEDS[speed]}"
     payload = {
         "model": model,
@@ -295,7 +375,7 @@ def _generate_audio_base64(text: str, voice: str, model: str, speed: str, style:
     }
     response = requests.post(
         GEMINI_INTERACTIONS_URL,
-        headers={"x-goog-api-key": GEMINI_API_KEY, "content-type": "application/json"},
+        headers={"x-goog-api-key": api_key or GEMINI_API_KEY, "content-type": "application/json"},
         json=payload,
         timeout=120,
     )
@@ -312,44 +392,54 @@ def _generate_audio_base64(text: str, voice: str, model: str, speed: str, style:
 
 
 def synthesize_speech(text: str, voice: str, speed: str, style: str = "trailer") -> Path:
-    """Generate audio with per-turn primary/lite fallback and transient retries."""
+    """Generate audio with the existing primary/lite fallback plus configured API-key rotation."""
     models = [GEMINI_MODEL]
     if GEMINI_FALLBACK_MODEL and GEMINI_FALLBACK_MODEL not in models:
         models.append(GEMINI_FALLBACK_MODEL)
     audio_b64 = None
     last_api_error = None
     retryable_statuses = {429, 500, 502, 503, 504}
+    key_retry_statuses = {401, 403, 429}
     for model_index, model in enumerate(models):
-        # The primary gets one attempt before the lite fallback is invoked.
-        # The fallback gets bounded retries so one transient response does not
-        # abort the entire combined multi-speaker file.
         max_attempts = TTS_FALLBACK_RETRIES if model_index else 1
         for attempt in range(1, max_attempts + 1):
-            try:
-                audio_b64 = _generate_audio_base64(text, voice, model, speed, style)
-                if model_index:
-                    logger.info(
-                        "Gemini TTS fallback succeeded for speaker turn: model=%s voice=%s attempt=%s",
-                        model, voice, attempt,
-                    )
-                break
-            except GeminiTTSAPIError as exc:
-                last_api_error = exc
-                logger.error(
-                    "Gemini TTS request failed: model=%s status=%s voice=%s attempt=%s/%s body=%s",
-                    exc.model, exc.status_code, voice, attempt, max_attempts, exc.body[:2000],
-                )
-                if model_index == 0 and exc.status_code in retryable_statuses and len(models) > 1:
-                    logger.warning(
-                        "Primary model rate-limited/unavailable for this speaker turn; "
-                        "invoking fallback model=%s",
-                        GEMINI_FALLBACK_MODEL,
-                    )
+            advance_model = False
+            retry_attempt = False
+            key_order = next_gemini_api_key_order()
+            for key_index, api_key in enumerate(key_order):
+                try:
+                    audio_b64 = _generate_audio_base64(text, voice, model, speed, style, api_key)
+                    if model_index:
+                        logger.info(
+                            "Gemini TTS fallback succeeded for speaker turn: model=%s voice=%s attempt=%s",
+                            model, voice, attempt,
+                        )
                     break
-                if exc.status_code not in retryable_statuses or attempt >= max_attempts:
+                except GeminiTTSAPIError as exc:
+                    last_api_error = exc
+                    logger.error(
+                        "Gemini TTS request failed: model=%s status=%s key_slot=%s/%s voice=%s attempt=%s/%s body=%s",
+                        exc.model, exc.status_code, key_index + 1, len(key_order),
+                        voice, attempt, max_attempts, exc.body[:2000],
+                    )
+                    if exc.status_code in key_retry_statuses and key_index + 1 < len(key_order):
+                        continue
+                    if model_index == 0 and exc.status_code in retryable_statuses and len(models) > 1:
+                        logger.warning(
+                            "Primary model rate-limited/unavailable after configured keys; invoking fallback model=%s",
+                            GEMINI_FALLBACK_MODEL,
+                        )
+                        advance_model = True
+                        break
+                    if exc.status_code in retryable_statuses and attempt < max_attempts:
+                        retry_attempt = True
+                        break
                     raise
+            if audio_b64 or advance_model:
+                break
+            if retry_attempt:
                 delay = TTS_RETRY_BACKOFF_SECONDS * (2 ** (attempt - 1))
-                logger.warning("Retrying fallback model after %.1fs for speaker turn", delay)
+                logger.warning("Retrying Gemini TTS fallback after %.1fs", delay)
                 time.sleep(delay)
         if audio_b64:
             break
@@ -442,7 +532,12 @@ class HealthHandler(BaseHTTPRequestHandler):
     """Minimal Render health endpoint; Telegram polling remains in the main thread."""
 
     def _health_body(self) -> bytes:
-        return json.dumps({"status": "ok", "service": "telegram-gemini-tts"}).encode()
+        return json.dumps({
+            "status": "ok",
+            "service": "telegram-gemini-tts",
+            "live_model": GEMINI_LIVE_MODEL,
+            "commit": os.getenv("RENDER_GIT_COMMIT", "local"),
+        }).encode()
 
     def do_GET(self) -> None:
         if self.path.rstrip("/") not in ("", "/health"):
@@ -629,11 +724,233 @@ def compile_script_to_mp3(segments: list[tuple[str, str, str]], speed: str, styl
         raise
 
 
+def live_system_instruction(user_data: dict) -> str:
+    custom = str(user_data.get("live_instructions", "")).strip()
+    return f"{custom}\n\n{LIVE_DEFAULT_INSTRUCTIONS}" if custom else LIVE_DEFAULT_INSTRUCTIONS
+
+
+def append_turn(history: list[dict], user_text: str, assistant_text: str) -> list[dict]:
+    if user_text.strip():
+        history.append({"role": "user", "parts": [{"text": user_text.strip()}]})
+    if assistant_text.strip():
+        history.append({"role": "model", "parts": [{"text": assistant_text.strip()}]})
+    return history[-12:]
+
+
+def live_pcm_to_mp3(pcm: bytes) -> Path:
+    if not pcm:
+        raise ValueError("Gemini Live returned empty audio")
+    temp_dir = Path(tempfile.mkdtemp(prefix="telegram-gemini-live-"))
+    pcm_path = temp_dir / "live-response.pcm"
+    mp3_path = temp_dir / "live-response.mp3"
+    try:
+        pcm_path.write_bytes(pcm)
+        subprocess.run(
+            ["ffmpeg", "-y", "-loglevel", "error", "-f", "s16le", "-ar", "24000", "-ac", "1",
+             "-i", str(pcm_path), "-codec:a", "libmp3lame", "-b:a", "128k", "-vn", str(mp3_path)],
+            check=True,
+            timeout=90,
+        )
+        if not mp3_path.exists() or mp3_path.stat().st_size == 0:
+            raise RuntimeError("FFmpeg produced an empty Gemini Live MP3")
+        pcm_path.unlink(missing_ok=True)
+        return mp3_path
+    except Exception:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        raise
+
+
+async def send_mp3_voice(message, audio_path: Path, caption: str) -> None:
+    voice_note_path = None
+    try:
+        voice_note_path = await asyncio.to_thread(convert_to_voice_note, audio_path)
+        with voice_note_path.open("rb") as voice_file:
+            await message.reply_voice(voice=voice_file, caption=caption[:900])
+    finally:
+        shutil.rmtree(audio_path.parent, ignore_errors=True)
+
+
+async def handle_text_chat(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> None:
+    status = await update.message.reply_text("Thinking (text-only reply)...")
+    history = context.user_data.setdefault("text_history", [])
+    try:
+        answer = await asyncio.to_thread(
+            generate_text_reply,
+            text=text,
+            history=history,
+            api_keys=next_gemini_api_key_order(),
+            model=GEMINI_TEXT_MODEL,
+            fallback_model=GEMINI_TEXT_FALLBACK_MODEL,
+        )
+        context.user_data["text_history"] = append_turn(history, text, answer)
+        await status.delete()
+        for chunk in split_text_for_tts(answer, max_length=3900):
+            await update.message.reply_text(chunk)
+    except Exception as exc:
+        logger.exception("Gemini text chat failed")
+        detail = "The text reply could not be generated. Please try again."
+        if isinstance(exc, GeminiTextError) and exc.status_code == 429:
+            detail = "Gemini text-model quota/rate limit reached for the configured project. Please wait and retry."
+        elif isinstance(exc, GeminiTextError) and exc.status_code in {401, 403}:
+            detail = "The configured Gemini API key is invalid or does not have access to the text model."
+        await status.edit_text(detail)
+
+
+def live_fallback_allowed(exc: GeminiLiveError) -> bool:
+    return exc.status_code is None or exc.status_code in {408, 429, 500, 502, 503, 504}
+
+
+async def live_text_fallback(
+    text: str | None,
+    audio_pcm: bytes | None,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> Path:
+    history = context.user_data.get("live_history", [])
+    instructions = live_system_instruction(context.user_data)
+    if audio_pcm:
+        text_for_model = "Please understand the user's voice message and answer it briefly in Burmese."
+        audio_data = pcm_to_wav_bytes(audio_pcm)
+    else:
+        text_for_model = text or ""
+        audio_data = None
+    answer = await asyncio.to_thread(
+        generate_text_reply,
+        text=text_for_model,
+        history=history,
+        api_keys=next_gemini_api_key_order(),
+        model=GEMINI_TEXT_MODEL,
+        fallback_model=GEMINI_TEXT_FALLBACK_MODEL,
+        system_instruction=instructions,
+        audio_data=audio_data,
+        audio_mime_type="audio/wav",
+    )
+    return await asyncio.to_thread(
+        synthesize_speech,
+        answer,
+        context.user_data.get("live_voice", "Kore"),
+        current_speed,
+        current_style,
+    )
+
+
+async def handle_live_text(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str) -> None:
+    status = await update.message.reply_text("Gemini Live is listening and preparing a spoken reply...")
+    voice = context.user_data.get("live_voice", "Kore")
+    history = context.user_data.get("live_history", [])
+    try:
+        result = await generate_live_response(
+            api_keys=next_gemini_api_key_order(),
+            voice=voice,
+            system_instruction=live_system_instruction(context.user_data),
+            text=text,
+            history=history,
+            timeout_seconds=LIVE_RESPONSE_TIMEOUT_SECONDS,
+        )
+        context.user_data["live_history"] = append_turn(history, text, result.output_transcript or "I replied verbally.")
+        audio_path = await asyncio.to_thread(live_pcm_to_mp3, result.audio_pcm)
+        await send_mp3_voice(update.message, audio_path, f"Gemini Live · {voice}")
+        await status.delete()
+    except GeminiLiveError as exc:
+        logger.exception("Gemini Live text turn failed")
+        if live_fallback_allowed(exc):
+            try:
+                fallback_path = await live_text_fallback(text, None, context)
+                await send_mp3_voice(update.message, fallback_path, f"Gemini TTS fallback · {voice}")
+                context.user_data["live_history"] = append_turn(history, text, "Answered using the text-plus-TTS fallback.")
+                await status.edit_text("Gemini Live was unavailable or rate-limited; the reply was generated with text mode and standard Gemini TTS.")
+                return
+            except Exception:
+                logger.exception("Text/TTS fallback after Gemini Live failure also failed")
+        await status.edit_text(
+            "Gemini Live voice reply failed. "
+            + ("The Live model may be rate-limited; select Gemini TTS or retry later." if exc.status_code == 429
+               else "Check the Gemini API key/model access and try again.")
+        )
+    except Exception:
+        logger.exception("Gemini Live text turn failed unexpectedly")
+        await status.edit_text("Gemini Live voice reply failed unexpectedly. Please try again or select Gemini TTS.")
+
+
+async def handle_live_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.message
+    audio_message = message.voice or message.audio
+    if not audio_message:
+        return
+    if context.user_data.get("engine", "text") != "live":
+        await message.reply_text(
+            "Voice-note chat is available in Gemini Live mode. Select it from /start → Reply engine."
+        )
+        return
+    if audio_message.file_size and audio_message.file_size > 20 * 1024 * 1024:
+        await message.reply_text("This audio file is too large. Please send a voice note under 20 MB.")
+        return
+
+    status = await message.reply_text("Gemini Live is processing your voice message...")
+    temp_dir = Path(tempfile.mkdtemp(prefix="telegram-gemini-live-input-"))
+    pcm_path = temp_dir / "input-16k.pcm"
+    input_path = None
+    try:
+        telegram_file = await audio_message.get_file()
+        suffix = Path(telegram_file.file_path or "voice.ogg").suffix or ".ogg"
+        input_path = temp_dir / f"telegram-input{suffix}"
+        await telegram_file.download_to_drive(custom_path=input_path)
+        await asyncio.to_thread(
+            subprocess.run,
+            ["ffmpeg", "-y", "-loglevel", "error", "-i", str(input_path), "-f", "s16le",
+             "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1", str(pcm_path)],
+            check=True,
+            timeout=90,
+        )
+        audio_pcm = pcm_path.read_bytes()
+        if not audio_pcm or len(audio_pcm) > 16000 * 2 * 120:
+            raise ValueError("Please send an audio message no longer than 2 minutes.")
+        voice = context.user_data.get("live_voice", "Kore")
+        history = context.user_data.get("live_history", [])
+        result = await generate_live_response(
+            api_keys=next_gemini_api_key_order(),
+            voice=voice,
+            system_instruction=live_system_instruction(context.user_data),
+            audio_pcm=audio_pcm,
+            history=history,
+            timeout_seconds=LIVE_RESPONSE_TIMEOUT_SECONDS,
+        )
+        input_text = result.input_transcript or "The user sent a voice message."
+        context.user_data["live_history"] = append_turn(
+            history, input_text, result.output_transcript or "I replied verbally."
+        )
+        audio_path = await asyncio.to_thread(live_pcm_to_mp3, result.audio_pcm)
+        await send_mp3_voice(message, audio_path, f"Gemini Live · {voice}")
+        await status.delete()
+    except GeminiLiveError as exc:
+        logger.exception("Gemini Live audio turn failed")
+        if live_fallback_allowed(exc):
+            try:
+                fallback_path = await live_text_fallback(None, audio_pcm if "audio_pcm" in locals() else None, context)
+                await send_mp3_voice(message, fallback_path, "Text model + standard Gemini TTS fallback")
+                await status.edit_text("Gemini Live was unavailable or rate-limited; your voice message was answered through text mode and standard Gemini TTS.")
+                return
+            except Exception:
+                logger.exception("Audio text/TTS fallback after Gemini Live failure also failed")
+        await status.edit_text(
+            "Gemini Live voice chat failed. "
+            + ("The Live model may be rate-limited; please retry later or send text." if exc.status_code == 429
+               else "Check Gemini Live model access and try again.")
+        )
+    except Exception as exc:
+        logger.exception("Gemini Live audio message failed")
+        await status.edit_text(f"Could not process that audio message: {str(exc)[:300]}")
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_owner(update):
         await reject_unauthorized(update)
     elif update.message:
-        await update.message.reply_text(welcome_text(), reply_markup=start_keyboard())
+        context.user_data.setdefault("engine", "text")
+        context.user_data.setdefault("live_voice", "Kore")
+        context.user_data.setdefault("live_instructions", "")
+        await update.message.reply_text(welcome_text(context.user_data), reply_markup=start_keyboard())
 
 
 async def setvoice_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -665,7 +982,39 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         return
     await query.answer()
     kind, value = query.data.split(":", 1)
-    if kind == "confirm":
+    if kind == "engine" and value in ENGINE_LABELS:
+        context.user_data["engine"] = value
+        context.user_data.pop("awaiting_live_prompt", None)
+        await query.edit_message_text(
+            f"✅ Reply engine selected: {ENGINE_LABELS[value]}\n\n"
+            + ("Ordinary messages will receive text replies; no audio is generated." if value == "text"
+               else "Text and voice-note messages will use Gemini Live audio responses." if value == "live"
+               else "Sent text will be synthesized using the existing Gemini TTS pipeline."),
+            reply_markup=start_keyboard(),
+        )
+    elif kind == "livevoice" and value in LIVE_VOICES:
+        context.user_data["live_voice"] = value
+        await query.edit_message_text(
+            f"✅ Gemini Live voice selected: {value}",
+            reply_markup=live_voice_keyboard(context.user_data),
+        )
+    elif kind == "liveprompt" and value == "set":
+        context.user_data["awaiting_live_prompt"] = True
+        await query.edit_message_text(
+            "Send the system instructions to use for future Gemini Live replies (maximum 1,000 characters). "
+            "Examples: ‘Speak in a calm, reflective Burmese narration style’ or ‘Use a clear, measured news-anchor delivery’. "
+            "Your next text message will be saved as instructions, not spoken.\n\n"
+            f"Current: {context.user_data.get('live_instructions') or 'Default Burmese voice assistant instructions'}",
+            reply_markup=live_voice_keyboard(context.user_data),
+        )
+    elif kind == "liveprompt" and value == "clear":
+        context.user_data["live_instructions"] = ""
+        context.user_data.pop("awaiting_live_prompt", None)
+        await query.edit_message_text(
+            "Custom Gemini Live system instructions cleared; the built-in Burmese assistant defaults are active.",
+            reply_markup=live_voice_keyboard(context.user_data),
+        )
+    elif kind == "confirm":
         confirm_kind, confirm_value = value.split(":", 1)
         if confirm_kind == "voice":
             index = int(confirm_value)
@@ -719,7 +1068,22 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         context.user_data.pop("pending_voice_index", None)
         context.user_data.pop("pending_style_key", None)
         context.user_data.pop("pending_voice_mode", None)
-        await query.edit_message_text(welcome_text(), reply_markup=start_keyboard())
+        await query.edit_message_text(welcome_text(context.user_data), reply_markup=start_keyboard())
+    elif kind == "menu" and value == "engine":
+        await query.edit_message_text(
+            f"Current engine: {ENGINE_LABELS.get(context.user_data.get('engine', 'text'), ENGINE_LABELS['text'])}\n\n"
+            "Choose an engine. Text chat uses text output. Audio is produced only when you choose a voice engine.",
+            reply_markup=engine_keyboard(context.user_data),
+        )
+    elif kind == "menu" and value == "livevoice":
+        await query.edit_message_text(
+            f"Gemini Live model: {GEMINI_LIVE_MODEL}\n"
+            f"Current Live voice: {context.user_data.get('live_voice', 'Kore')}\n"
+            f"System instructions: {context.user_data.get('live_instructions') or 'Default Burmese voice assistant instructions'}\n\n"
+            "Select a preset voice or set a custom system instruction. Live voice-note conversations are handled as "
+            "short-lived turn-by-turn sessions, rather than a continuously open Telegram call.",
+            reply_markup=live_voice_keyboard(context.user_data),
+        )
     elif kind == "menu" and value == "voice":
         current_gender = next(gender for name, gender in VOICE_CATALOG if name == current_voice)
         await query.edit_message_text(
@@ -830,6 +1194,27 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     text = update.message.text.strip()
     if not text:
         return
+    if context.user_data.get("awaiting_live_prompt"):
+        if len(text) > 1000:
+            await update.message.reply_text("System instructions must be 1,000 characters or fewer. Send a shorter instruction.")
+            return
+        context.user_data["live_instructions"] = text
+        context.user_data.pop("awaiting_live_prompt", None)
+        await update.message.reply_text(
+            "✅ Gemini Live system instructions saved. Your next message will be treated as a request.\n\n"
+            + text[:1000],
+            reply_markup=live_voice_keyboard(context.user_data),
+        )
+        return
+
+    engine = context.user_data.setdefault("engine", "text")
+    if engine == "text":
+        await handle_text_chat(update, context, text)
+        return
+    if engine == "live":
+        await handle_live_text(update, context, text)
+        return
+
     if current_voice_mode == "single":
         segments = [("Narrator", chunk, current_voice) for chunk in split_text_for_tts(text)]
         mode_label = VOICE_MODES["single"]
@@ -876,6 +1261,14 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             shutil.rmtree(audio_path.parent, ignore_errors=True)
 
 
+async def handle_audio_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_owner(update):
+        await reject_unauthorized(update)
+        return
+    if update.message and (update.message.voice or update.message.audio):
+        await handle_live_audio(update, context)
+
+
 async def handle_other_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_owner(update):
         await reject_unauthorized(update)
@@ -888,8 +1281,9 @@ def build_application() -> Application:
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CommandHandler("setvoice", setvoice_command))
     application.add_handler(CommandHandler("setspeed", setspeed_command))
-    application.add_handler(CallbackQueryHandler(callback_handler, pattern=r"^(menu|voice|speed|style|mode|confirm|back):"))
+    application.add_handler(CallbackQueryHandler(callback_handler, pattern=r"^(menu|voice|speed|style|mode|confirm|back|engine|livevoice|liveprompt):"))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
+    application.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_audio_message))
     application.add_handler(MessageHandler(~filters.TEXT & ~filters.COMMAND, handle_other_message))
     return application
 
@@ -897,7 +1291,8 @@ def build_application() -> Application:
 if __name__ == "__main__":
     start_health_server()
     logger.info(
-        "Starting Gemini TTS bot for %s authorized users: model=%s voice=%s speed=%s",
-        len(ALLOWED_TELEGRAM_USER_IDS), GEMINI_MODEL, current_voice, current_speed,
+        "Starting Gemini bot for %s authorized users: tts_model=%s live_model=%s text_model=%s gemini_key_count=%s voice=%s speed=%s",
+        len(ALLOWED_TELEGRAM_USER_IDS), GEMINI_MODEL, GEMINI_LIVE_MODEL, GEMINI_TEXT_MODEL,
+        len(GEMINI_API_KEYS), current_voice, current_speed,
     )
     build_application().run_polling(allowed_updates=Update.ALL_TYPES)

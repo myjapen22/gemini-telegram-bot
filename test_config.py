@@ -4,8 +4,10 @@ from dotenv import load_dotenv
 
 load_dotenv(dotenv_path=".env")
 
-required = ["TELEGRAM_BOT_TOKEN", "GEMINI_API_KEY", "ALLOWED_TELEGRAM_USER_IDS"]
+required = ["TELEGRAM_BOT_TOKEN", "ALLOWED_TELEGRAM_USER_IDS"]
 missing = [name for name in required if not os.getenv(name)]
+if not (os.getenv("GEMINI_API_KEY") or os.getenv("GEMINI_API_KEYS")):
+    missing.append("GEMINI_API_KEY or GEMINI_API_KEYS")
 if missing:
     raise SystemExit("Missing environment variables: " + ", ".join(missing))
 
@@ -25,6 +27,11 @@ assert bot.SPEED_LABELS == {
     "very_fast": "1.5x Very Fast",
 }
 assert bot.ALLOWED_TELEGRAM_USER_IDS
+assert bot.GEMINI_LIVE_MODEL == "gemini-3.8-live"
+assert bot.GEMINI_TEXT_MODEL == "gemini-3.8-flash"
+assert set(bot.LIVE_VOICES) == {"Zephyr", "Puck", "Charon", "Kore", "Fenrir"}
+assert bot.engine_keyboard({"engine": "text"}).inline_keyboard[0][0].callback_data == "engine:text"
+assert bot.live_voice_keyboard({"live_voice": "Kore"}).inline_keyboard[0][1].callback_data == "livevoice:Puck"
 app = bot.build_application()
 assert app is not None
-print("Gemini TTS configuration and application construction passed; no network calls were made.")
+print("Gemini text/Live/TTS configuration and application construction passed; no network calls were made.")

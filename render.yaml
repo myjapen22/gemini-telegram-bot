@@ -12,12 +12,20 @@ services:
         sync: false
       - key: GEMINI_API_KEY
         sync: false
+      - key: GEMINI_API_KEYS
+        sync: false
       - key: ALLOWED_TELEGRAM_USER_IDS
         value: "7589831382"
       - key: GEMINI_MODEL
         value: gemini-3.8-flash-tts
       - key: GEMINI_FALLBACK_MODEL
         value: gemini-3.8-flash-lite-tts
+      - key: GEMINI_TEXT_MODEL
+        value: gemini-3.8-flash
+      - key: LIVE_RESPONSE_TIMEOUT_SECONDS
+        value: "90"
+      - key: GEMINI_MAX_KEY_ATTEMPTS
+        value: "5"
       - key: DEFAULT_VOICE
         value: Kore
       - key: DEFAULT_SPEED

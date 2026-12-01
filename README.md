@@ -1,6 +1,6 @@
-# Telegram Gemini Text-to-Speech Bot
+# Telegram Gemini Text, Live Voice, and TTS Bot
 
-Private Telegram bot using Google Gemini TTS. It generates Burmese or multilingual audio, converts Gemini WAV output to downloadable MP3 files with FFmpeg, and sends them through Telegram's standard audio upload.
+Private Telegram bot with three per-user routes: text-only Gemini chat by default, Gemini Multimodal Live voice turns, and the existing Gemini TTS script-generation pipeline. Live voice turns accept Telegram voice notes or typed messages, use preset voices and custom system instructions, and convert audio with FFmpeg. No local ML model is loaded.
 
 ## Render free web-service mode
 
@@ -10,7 +10,9 @@ The included `render.yaml` creates a Docker-based free web service. An external 
 
 ## Included deployment files
 
-- `bot.py` — Telegram bot, Gemini TTS, MP3 delivery, long-text chunking, multi-user authorization, and `/health`.
+- `bot.py` — Telegram menus, per-user engine state, Gemini TTS fallback, audio conversion, multi-user authorization, and `/health`.
+- `gemini_live.py` — Google GenAI Live WebSocket client and text-response fallback helpers.
+- `test_gemini_live.py` — mocked Live SDK, key rotation, text fallback, and audio-framing tests.
 - `requirements.txt` — Python dependencies.
 - `Dockerfile` — Python + FFmpeg runtime.
 - `render.yaml` — Render free web-service Blueprint.
@@ -21,9 +23,14 @@ The included `render.yaml` creates a Docker-based free web service. An external 
 ```text
 TELEGRAM_BOT_TOKEN=<BotFather token>
 GEMINI_API_KEY=<Google AI Studio API key>
+# Optional comma-separated additional keys; keys from the same project share its quota.
+GEMINI_API_KEYS=<key-1,key-2>
 ALLOWED_TELEGRAM_USER_IDS=7589831382
 GEMINI_MODEL=gemini-3.8-flash-tts
 GEMINI_FALLBACK_MODEL=gemini-3.8-flash-lite-tts
+GEMINI_TEXT_MODEL=gemini-3.8-flash
+LIVE_RESPONSE_TIMEOUT_SECONDS=90
+GEMINI_MAX_KEY_ATTEMPTS=5
 DEFAULT_VOICE=Kore
 DEFAULT_SPEED=normal
 MAX_TEXT_LENGTH=4000
@@ -33,12 +40,12 @@ MAX_TEXT_LENGTH=4000
 
 1. Create a private GitHub repository and push this project.
 2. In Render, choose **New → Blueprint**, select the repository, and apply `render.yaml`.
-3. Enter `TELEGRAM_BOT_TOKEN` and `GEMINI_API_KEY` when Render asks for secret values.
+3. Enter `TELEGRAM_BOT_TOKEN` and `GEMINI_API_KEY` when Render asks for secret values. `GEMINI_API_KEYS` is optional and can hold comma-separated keys from independently limited projects.
 4. Confirm the service is a **Web Service** on the `free` plan.
 5. After deployment, open the service URL plus `/health`. It should return:
 
    ```json
-   {"status":"ok","service":"telegram-gemini-tts"}
+   {"status":"ok","service":"telegram-gemini-tts","live_model":"gemini-3.8-live","commit":"<Render commit SHA>"}
    ```
 
 6. For best-effort wakeups, create an UptimeRobot HTTP monitor for `https://<your-render-subdomain>.onrender.com/health` with a 5-minute interval. UptimeRobot requires its own account and may not prevent all platform sleep behavior.
@@ -71,6 +78,6 @@ python bot.py
 - `/setvoice` — complete Gemini prebuilt voice catalog
 - `/setspeed` — Slow, Normal, Fast
 
-Messages longer than 4,000 characters are split safely into multiple downloadable MP3 files. Unauthorized users receive a private-bot message and cannot call Gemini.
+Use `/start` to choose **Text chat** (default), **Gemini Live voice chat**, or **Gemini TTS**. In Live mode, send a text prompt or Telegram voice note/audio clip; each turn uses a bounded Live API session. The Live menu lets you choose Zephyr, Puck, Charon, Kore, or Fenrir and save custom system instructions. To use the original script-to-MP3 workflow, select Gemini TTS. Messages longer than 4,000 characters are split safely into multiple MP3 segments in that route. Unauthorized users cannot call Gemini.
 
-The primary model is Google's Gemini 3.8 Flash TTS model. If it returns a temporary 429/5xx error, the bot makes one attempt with the supported Gemini 3.8 Flash-Lite TTS model. A 429 caused by the project's Free Tier daily quota cannot be bypassed by changing the API key or using `gemini-2.0-flash`; that model is not a TTS audio-output model. The bot logs the exact status, model, and sanitized API response and reports quota failures clearly in Telegram.
+Gemini 3.8 Live uses audio response mode, so regular queries use the separate text-only `gemini-3.8-flash` route. Live connection or quota failures fall back to text generation followed by standard Gemini TTS when possible. The bot accepts `GEMINI_API_KEYS` and rotates keys on key-specific authorization/quota errors. Gemini rate limits are project-scoped, so multiple keys from the same project do not add quota. Existing primary/lite TTS model fallback remains available. Google's [current model pricing page](https://ai.google.dev/gemini-api/docs/models/gemini-3.8-live) lists Gemini 3.8 Live as free of charge on the Free Tier, but applicable quotas and pricing can change.
